@@ -18,6 +18,66 @@ See [PLAN.md](../PLAN.md) for the full design rationale and the authoritative KB
 - **One thing per CI**, numbered `STEP n`. Each discovery script emits one line; the compliance rule
   is *value Equals `Compliant`*.
 
+## Signing & functional testing
+
+> **Enterprise requirement:** execution policy is enforced — scripts must carry a valid
+> Authenticode signature before they will run. Re-sign after every edit.
+
+### 1. Sign the scripts
+
+**Bootstrap (first run, or after editing `Tools\Sign-Scripts.ps1` itself)**
+
+`Tools\Sign-Scripts.ps1` arrives unsigned on initial clone. Sign the whole repo in one shot from
+any PowerShell session (no execution-policy restriction on `Set-AuthenticodeSignature` itself):
+
+```powershell
+$cert = Get-Item Cert:\CurrentUser\My\5DDA731485FA5A0CEAE0BF00D87AB19757F8F30D
+Get-ChildItem C:\path\to\UEFICA2023 -Recurse -Include *.ps1,*.psm1 |
+    Where-Object { $_.FullName -notlike '*\Build\Export\*' -and $_.FullName -notlike '*\Build\Digests\*' } |
+    ForEach-Object {
+        Set-AuthenticodeSignature $_.FullName $cert -TimestampServer http://timestamp.digicert.com
+    }
+```
+
+Replace `C:\path\to\UEFICA2023` with the actual repo root. The `-TimestampServer` argument countersigns
+each signature with an RFC 3161 timestamp so signatures stay valid after the certificate expires.
+
+**Ongoing** — after editing any script, re-sign everything:
+
+```powershell
+.\Tools\Sign-Scripts.ps1
+```
+
+This signs all `.ps1` and `.psm1` files in the repo and timestamps each signature via DigiCert's TSA.
+
+### 2. Run functional tests
+
+From an **elevated 64-bit PowerShell** on a UEFI + Secure Boot device:
+
+```powershell
+.\Tools\Invoke-TestSuite.ps1
+```
+
+Each step prints its compliance token alongside a `PASS`/`FAIL` verdict. **PASS** = exactly one
+line of output (ConfigMgr contract met). The token itself is the device's current rollout state —
+non-`Compliant` tokens on eligibility steps (1–6) mean the device needs attention before continuing.
+
+To simulate the 32-bit ConfigMgr client host and exercise the sysnative 64-bit relaunch in
+steps 9–12 and 15:
+
+```powershell
+.\Tools\Invoke-TestSuite.ps1 -Use32Bit
+```
+
+If `PSScriptAnalyzer` is installed the test suite runs a lint pass automatically at the end. Install
+it once with:
+
+```powershell
+Install-Module PSScriptAnalyzer -Scope CurrentUser
+```
+
+---
+
 ## Step index
 
 | # | CI | Folder | Remediation |

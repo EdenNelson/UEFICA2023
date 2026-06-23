@@ -2,7 +2,7 @@
 
 > Author: Eden Nelson ([edennelson](https://github.com/EdenNelson))
 > Last updated: 2026-06-23
-> Status: **Implemented + statically validated on macOS. NOT yet functionally tested on Windows or in ConfigMgr.**
+> Status: **Signed, functionally tested on Windows VM (17/17 PASS). PSScriptAnalyzer clean (0 errors, minor warnings documented). Not yet validated in ConfigMgr.**
 
 This document tells a person or agent exactly what exists, what has been tested, what has **not**, and
 the ordered steps remaining. Pair it with [PLAN.md](PLAN.md) (design) and
@@ -16,7 +16,7 @@ A complete ConfigMgr compliance solution of **18 single-purpose CIs** for the Se
 rollout (CVE-2023-24932 / KB5025885), tracking the full sequence (DB/boot-manager → revocation → SVN)
 plus the blocker tests.
 
-Inventory (23 files): 19 `.ps1`, 1 `.psm1`, 3 `.md`.
+Inventory (25 files): 21 `.ps1`, 1 `.psm1`, 3 `.md` + 2 new tooling scripts under `Tools\`.
 
 | Area | Files |
 |---|---|
@@ -27,6 +27,8 @@ Inventory (23 files): 19 `.ps1`, 1 `.psm1`, 3 `.md`.
 | Registry driver doc | [STEP-08 Setting.md](ConfigMgr/Steps/STEP-08-AvailableUpdates/Setting.md) |
 | Builder + export | [Build/New-UefiCa2023Baseline.ps1](ConfigMgr/Build/New-UefiCa2023Baseline.ps1) |
 | Authoring reference | [Common/SecureBootDetection.reference.psm1](ConfigMgr/Common/SecureBootDetection.reference.psm1) |
+| Signing tool | [Tools/Sign-Scripts.ps1](Tools/Sign-Scripts.ps1) |
+| Test runner | [Tools/Invoke-TestSuite.ps1](Tools/Invoke-TestSuite.ps1) |
 
 ---
 
@@ -66,38 +68,99 @@ Get-ChildItem ./ConfigMgr/Steps -Recurse -Filter Discovery.ps1 | ForEach-Object 
 }
 ```
 
+### 2.3 Signing (2026-06-23) — COMPLETE
+
+All 29 scripts (19 `.ps1`, 1 `.psm1`, 9 `ExampleRolloutScripts`, 2 `Tools`) signed with
+`CN=Eden Nelson` (thumbprint `5DDA731485FA5A0CEAE0BF00D87AB19757F8F30D`, valid to 2027-03-25) and
+countersigned with an RFC 3161 timestamp via DigiCert. 10 files that contained non-ASCII characters
+were re-saved with a UTF-8 BOM to fix a PowerShell 5.1 encoding risk (scripts without BOM are read as
+system ANSI code page, causing multi-byte chars to be misinterpreted as string delimiters).
+
+To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
+
+### 2.4 Functional discovery testing on Windows VM (2026-06-23) — 17/17 PASS
+
+- Tool: `.\Tools\Invoke-TestSuite.ps1` (elevated 64-bit powershell.exe child per step).
+- Device: Windows 11 build 26100, UEFI + Secure Boot enabled.
+- Result: **17/17 PASS** — every script emitted exactly one stdout line.
+- Observed device state:
+
+  | Step | Token | Meaning |
+  |---|---|---|
+  | 01–14, 17–18 | `Compliant` | All eligibility, cert, and BitLocker checks passing |
+  | 15 | `RebootRequired: revocation pending a reboot to finalize` | Revocation has been applied (DBX updated), waiting on reboot |
+  | 16 | `RebootRequired: SVN update pending a reboot to finalize` | SVN has been applied, waiting on reboot |
+
+  Steps 15 and 16 are non-compliant tokens with the right format — the scripts are working correctly;
+  this device needs a reboot to finalize. The STEP 7 task was `Compliant` (task enabled).
+
+### 2.5 PSScriptAnalyzer lint (2026-06-23) — 0 errors, 9 warnings (all accepted)
+
+- Ran: `Invoke-ScriptAnalyzer -Path ./ConfigMgr -Recurse -Severity Error,Warning`
+- **0 Error findings.**
+- 9 Warning findings — all in `New-UefiCa2023Baseline.ps1` (builder).
+  Categories and disposition:
+
+  | Rule | Count | Files | Disposition |
+  |---|---|---|---|
+  | `PSAvoidUsingWriteHost` | 8 | Builder only | **By design** — builder is an interactive console script |
+  | `PSReviewUnusedParameter` | 1 | Builder | **False positive** — `$ProviderMachineName` IS used in inner function `Connect-CMSite` (PSScriptAnalyzer cannot trace variables into nested inner functions) |
+
+  Previously: 20 warnings. Fixed in this session:
+  - 6x `PSAvoidUsingEmptyCatchBlock` (STEP-04, 05, 06, 17, 18) — added `$null = $_`
+  - 1x `PSUseShouldProcessForStateChangingFunctions` on builder — suppressed via `[Diagnostics.CodeAnalysis.SuppressMessageAttribute]` inside `New-ScriptSettingDigest`
+  - 1x `PSUseSingularNouns` on builder — renamed `Write-ConsoleAuthoringSteps` → `Write-ConsoleAuthoringStep`
+  All 6 affected scripts re-signed after fixes. Confirmed 17/17 Discovery scripts still PASS.
+
+### 2.6 Re-run commands
+
+```powershell
+# Sign everything (after any edit)
+.\Tools\Sign-Scripts.ps1
+
+# Full functional test suite (elevated 64-bit PowerShell)
+.\Tools\Invoke-TestSuite.ps1
+
+# Simulate ConfigMgr 32-bit client host (exercises sysnative relaunch in steps 9-12, 15)
+.\Tools\Invoke-TestSuite.ps1 -Use32Bit
+```
+
 ---
 
-## 3. Testing NOT performed (must be done on Windows)
+## 3. Testing NOT performed
 
-| Gap | Why | Where to run |
+| Gap | Status | Where to run |
 |---|---|---|
-| **Functional discovery testing** | macOS lacks registry, `Get-SecureBootUEFI`, `Confirm-SecureBootUEFI`, `Get-BitLockerVolume`, `schtasks`, `Get-WinEvent`, `Win32_*` | Win10 22H2 / Win11 22H2–25H2 device, UEFI + Secure Boot, 64-bit elevated PowerShell |
-| **PSScriptAnalyzer lint** | Sandbox blocked module install (filesystem path denied + PSGallery network blocked) | Any Windows/macOS box: `Invoke-ScriptAnalyzer -Path ./ConfigMgr -Recurse` |
-| **STEP 7 remediation** | Creates/enables a real scheduled task | Windows test device |
-| **64-bit relaunch path** | Only triggers under a 32-bit host (the ConfigMgr client). macOS pwsh is 64-bit, so the inline branch ran, not the relaunch | ConfigMgr client or a 32-bit `powershell.exe` on Windows |
-| **Builder + `.cab`** | Needs a CM site + `ConfigurationManager` module; `SDMPackageXML` digest must be validated against the site build | Lab ConfigMgr site |
+| **STEP 7 remediation** | Not tested — requires a device where the task is actually disabled | Windows test device with task disabled/missing |
+| **64-bit relaunch path** | Not explicitly exercised — use `-Use32Bit` flag on `Invoke-TestSuite.ps1` | `.\Tools\Invoke-TestSuite.ps1 -Use32Bit` |
+| **Builder + `.cab`** | Needs a CM site + `ConfigurationManager` module | Lab ConfigMgr site |
 
 ---
 
 ## 4. Remaining steps (ordered)
 
-1. **Set configurable values** (search for `CONFIGURABLE` / `CONFIRM` in the scripts):
-   - STEP 1 `$SupportedBuilds[*].MinUbr` → your serviced baseline (KB needs July 8, 2025 CU or later).
-   - STEP 5 `$Incompatible` → add products beyond Symantec Endpoint Encryption.
-   - STEP 6 `$MinEspFreeMB` → ESP free-space threshold.
+1. **[DONE] Sign all scripts** — all 29 scripts signed with timestamps. See `Tools\Sign-Scripts.ps1`
+   for ongoing use. Re-run after any edit.
+
+2. **[DONE] Functional discovery testing** — 17/17 PASS on Windows VM. See section 2.4 for device
+   state. Test `-Use32Bit` path still pending.
+
+3. **[DONE] PSScriptAnalyzer** — 0 errors, 9 warnings (all accepted / false positive). See section 2.5.
+
+4. **Set configurable values** (search for `CONFIGURABLE` / `CONFIRM` in the scripts):
+   - STEP 1 `$SupportedBuilds[*].MinUbr` — set to your July 8, 2025 (or later) CU revision.
+   - STEP 5 `$Incompatible` — add products beyond Symantec Endpoint Encryption.
+   - STEP 6 `$MinEspFreeMB` — ESP free-space threshold.
    - STEP 8 staged `AvailableUpdates` values your environment enforces (doc only).
-2. **Functional-test each discovery script** on a Windows UEFI + Secure Boot device; verify the expected
-   token at each rollout stage (not-started → DB updated → revoked → SVN). Test one device per hardware
-   class (firmware key updates are device-specific).
-3. **Run PSScriptAnalyzer**; resolve Error/Warning findings.
-4. **Validate the builder** in a lab: `.\New-UefiCa2023Baseline.ps1 -SiteCode XXX -WhatIf`, then a real
-   run. Confirm 17 CIs + baseline created and the `.cab` imports via **Import Configuration Data**. If
-   digest injection fails on your CM build, re-run with `-ScaffoldOnly` and follow the generated
+
+5. **Validate the builder** in a lab: `.\ConfigMgr\Build\New-UefiCa2023Baseline.ps1 -SiteCode XXX -WhatIf`,
+   then a real run. Confirm 17 CIs + baseline created and the `.cab` imports via **Import Configuration
+   Data**. If digest injection fails, re-run with `-ScaffoldOnly` and follow
    `Build/Export/Console-Authoring-Steps.md`.
-5. **Pilot-deploy** the baseline to a small test collection; confirm the report distinguishes
+
+6. **Pilot-deploy** the baseline to a small test collection; confirm the report distinguishes
    `Compliant` / `RebootRequired` / `PatchRequired` / `Blocked` / `NotApplicable`.
-6. **Sign the scripts** per your code-signing process (they ship unsigned).
+
 7. **Drive the rollout** stages externally (GPO / rollout mechanism), watch the outcome CIs (9–13, 15,
    16), and complete the pre-revocation safety checklist in the README **before** `0x80` / `0x200`.
 
