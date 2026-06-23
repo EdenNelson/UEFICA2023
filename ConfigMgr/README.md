@@ -1,0 +1,127 @@
+# UEFI CA 2023 — Secure Boot Rollout Compliance Baseline (ConfigMgr)
+
+> Author: Eden Nelson ([edennelson](https://github.com/EdenNelson))
+> A Microsoft Configuration Manager **Compliance Baseline** of **18 single-purpose Configuration
+> Items** that track the Secure Boot certificate rollout for **CVE-2023-24932 / KB5025885** through
+> the full sequence — DB & boot-manager update → DBX revocation → SVN — and test for the blockers
+> that stop a device from getting into compliance.
+
+See [PLAN.md](../PLAN.md) for the full design rationale and the authoritative KB5025885 facts.
+
+## Design rules
+
+- **No reboots in remediation.** Any step that needs a restart reports a non-compliant
+  `RebootRequired: …` value instead of rebooting.
+- **The baseline never writes `AvailableUpdates`** and never drives the cert update. It is
+  verify-and-report, except the single safe, no-reboot remediation in **STEP 7** (enable the
+  servicing task).
+- **One thing per CI**, numbered `STEP n`. Each discovery script emits one line; the compliance rule
+  is *value Equals `Compliant`*.
+
+## Step index
+
+| # | CI | Folder | Remediation |
+|---|----|--------|-------------|
+| 1 | Patchable Windows build | [STEP-01](Steps/STEP-01-PatchableBuild/Discovery.ps1) | report-only |
+| 2 | UEFI booted | [STEP-02](Steps/STEP-02-UefiBooted/Discovery.ps1) | report-only |
+| 3 | Secure Boot enabled | [STEP-03](Steps/STEP-03-SecureBootEnabled/Discovery.ps1) | report-only |
+| 4 | Device eligible for mitigations | [STEP-04](Steps/STEP-04-DeviceEligible/Discovery.ps1) | report-only |
+| 5 | No incompatible boot software | [STEP-05](Steps/STEP-05-NoIncompatibleBootSoftware/Discovery.ps1) | report-only |
+| 6 | Update readiness | [STEP-06](Steps/STEP-06-UpdateReadiness/Discovery.ps1) | report-only |
+| 7 | Secure-Boot-Update task enabled | [STEP-07](Steps/STEP-07-SecureBootUpdateTask/Discovery.ps1) | **enable/create task** |
+| 8 | AvailableUpdates driver doc | [STEP-08 Setting.md](Steps/STEP-08-AvailableUpdates/Setting.md) | report-only (doc) |
+| 9 | KEK 2023 updated | [STEP-09](Steps/STEP-09-KEK2023/Discovery.ps1) | report-only |
+| 10 | DB updated (Windows UEFI CA 2023) | [STEP-10](Steps/STEP-10-DB-WindowsUEFICA2023/Discovery.ps1) | report-only |
+| 11 | DB 3P (Microsoft UEFI CA 2023) | [STEP-11](Steps/STEP-11-DB-MicrosoftUEFICA2023/Discovery.ps1) | report-only |
+| 12 | Option ROM 3P (Microsoft Option ROM UEFI CA 2023) | [STEP-12](Steps/STEP-12-DB-OptionROM2023/Discovery.ps1) | report-only |
+| 13 | Servicing complete | [STEP-13](Steps/STEP-13-ServicingComplete/Discovery.ps1) | report-only |
+| 14 | BitLocker recovery key safeguarded | [STEP-14](Steps/STEP-14-BitLockerKeySafeguarded/Discovery.ps1) | report-only |
+| 15 | Revocation applied | [STEP-15](Steps/STEP-15-RevocationApplied/Discovery.ps1) | report-only |
+| 16 | SVN applied | [STEP-16](Steps/STEP-16-SVNApplied/Discovery.ps1) | report-only |
+| 17 | No blocking errors or progress stalls | [STEP-17](Steps/STEP-17-NoBlockingErrors/Discovery.ps1) | report-only |
+| 18 | Reboot status | [STEP-18](Steps/STEP-18-RebootStatus/Discovery.ps1) | report-only |
+
+## Compliance value glossary
+
+Every discovery script outputs one of these. The rule passes only on `Compliant`; everything else is
+non-compliant and the **string itself becomes the setting's Current Value** in the report.
+
+| Value | Meaning |
+|---|---|
+| `Compliant` | Compliant, or the step does not apply to this device |
+| `PatchRequired: …` | OS below the serviced patch baseline (STEP 1) |
+| `UnsupportedOS: …` | Release out of scope / out of servicing (STEP 1) |
+| `Blocked: …` | Device class / software cannot apply the mitigations (STEP 2, 4, 5, 6) |
+| `SecureBootDisabled: …` | UEFI device with Secure Boot off (STEP 3) |
+| `TaskDisabled` / `TaskMissing` | Servicing task not enabled (STEP 7 — remediable) |
+| `NotUpdated: …` / `NotRevoked: …` / `NotApplied: …` | Stage not yet applied (reboot-gated, driven outside this baseline) |
+| `Pending: …` / `NotStarted: …` | Servicing in progress / not begun (STEP 13) |
+| `RebootRequired: …` | A reboot is needed to finish a pending operation — **never auto-rebooted** |
+| `RecoveryKeyMissing: …` | BitLocker on with no recovery protector (STEP 14) |
+| `MissingKEK / KnownIssue / FirmwareError / Backoff / OptedOut` | Progress blockers (STEP 17) |
+| `NeedsReview: …` | Could not read a UEFI variable / value — investigate |
+
+## Build & import
+
+Run on the ConfigMgr site server / console host:
+
+```powershell
+# Dry run first
+.\Build\New-UefiCa2023Baseline.ps1 -SiteCode PS1 -WhatIf
+
+# Create the 17 script CIs + baseline and export a .cab
+.\Build\New-UefiCa2023Baseline.ps1 -SiteCode PS1 -ProviderMachineName cm01.contoso.com
+```
+
+- The builder creates each CI, attaches the Discovery (and STEP 7 Remediation) scripts via
+  `SDMPackageXML`, adds them to the baseline, and exports `Build\Export\UEFI-CA-2023-Baseline.cab`.
+- If digest injection is not possible on your site build, re-run with `-ScaffoldOnly`; the builder
+  creates the CI shells and writes `Build\Export\Console-Authoring-Steps.md` with exact per-CI
+  console steps. (STEP 8 is documented separately in its `Setting.md`.)
+
+### CI authoring settings (console or builder)
+
+- **Run scripts using the logged-on user credentials = No** (run as SYSTEM).
+- **Run scripts in 64-bit = Yes.** The cert-reading steps (9–12, 15) also self-relaunch in 64-bit, so
+  they work either way; setting 64-bit avoids the extra relaunch.
+- Compliance rule: discovered value **Equals** `Compliant`.
+- Remediation: enable **only** on STEP 7.
+
+## Deployment order
+
+1. Deploy the baseline to a **pilot collection** first (test one device per hardware class — firmware
+   key updates are device-specific).
+2. Drive mitigation **#1+#2** (`AvailableUpdates = 0x5944`) from your rollout mechanism; watch
+   STEPs 9, 10, 13 go compliant. Use STEP 17 to triage stuck devices.
+3. Confirm STEPs 11–12 (third-party) compliant on devices that need them **before** revocation.
+4. Complete the pre-revocation safety checklist below.
+5. Drive mitigation **#3** (`0x80`) revocation; watch STEP 15. Then **#4** (`0x200`) SVN; watch STEP 16.
+
+## Pre-revocation safety checklist (mitigations #3 and #4 are irreversible)
+
+- [ ] **BitLocker recovery keys backed up / escrowed** (AD, Entra ID, or Intune) — STEP 14 flags the
+      missing-protector case; escrow itself is confirmed server-side.
+- [ ] **Recovery media created/refreshed** with boot files signed by `Windows UEFI CA 2023`.
+- [ ] **All OSes updated on multi-boot devices** — revocation can render an un-updated OS unbootable.
+- [ ] **No device-class blockers** outstanding (STEP 4/5/17): HP Sure Start firmware, Arm64/Qualcomm,
+      VMware x86 VMs, Symantec Endpoint Encryption, Apple T2 / Boot Camp.
+- [ ] STEPs 9–13 compliant fleet-wide.
+
+> **Irreversible:** once the revocation is applied, it cannot be removed while Secure Boot stays on —
+> even reformatting will not remove it. Test thoroughly per hardware class.
+
+## Configurable values to confirm before production
+
+- **STEP 1** — minimum build/UBR per release (default `0` = any revision passes). Set to your serviced
+  baseline (KB5025885 needs the **July 8, 2025** monthly update or later).
+- **STEP 5** — extend `$Incompatible` beyond Symantec Endpoint Encryption as needed.
+- **STEP 6** — `$MinEspFreeMB` EFI System Partition free-space threshold (default 50 MB).
+- **STEP 8** — the staged `AvailableUpdates` values (`0x5944` → `0x80` → `0x200`) your environment
+  enforces. See [Setting.md](Steps/STEP-08-AvailableUpdates/Setting.md).
+
+## Notes
+
+- `Common/SecureBootDetection.reference.psm1` is an **authoring reference only**. ConfigMgr runs each
+  CI script standalone, so its helpers are **inlined** into every `Discovery.ps1` — there is no
+  runtime module dependency.
+- Scripts ship **unsigned**; sign them at release per your code-signing process.
