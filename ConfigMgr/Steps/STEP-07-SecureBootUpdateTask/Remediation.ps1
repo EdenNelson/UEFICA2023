@@ -19,6 +19,15 @@
 
 $taskName = '\Microsoft\Windows\PI\Secure-Boot-Update'
 
+# Out of scope when Secure Boot is off (enabling SB is a manual firmware action in a
+# multi-manufacturer fleet). STEP 03 reports it; never remediate an SB-off device here.
+$sbState = $null
+try { $sbState = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled' -ErrorAction Stop).UEFISecureBootEnabled } catch { $null = $_ }
+if ($null -eq $sbState -or [int]$sbState -ne 1) {
+    Write-Output 'No action: Secure Boot not enabled (out of scope; STEP 03 reports for manual remediation)'
+    exit 0
+}
+
 # Single-quoted here-string: the $(@...) resource refs must stay literal.
 $taskXml = @'
 <?xml version="1.0" encoding="UTF-16"?>
@@ -92,8 +101,8 @@ try {
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUbg3M2VahQ0wcBU4/qcGTQlRm
-# yyugghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUivZx4PUCPZggDgLAXjjQWtt+
+# lLegghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -233,28 +242,28 @@ try {
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQULhOZZf5eoPshSa2N
-# OrMrPsz632MwDQYJKoZIhvcNAQEBBQAEggEAnHrKFjaT/c/LLZymqX4eTg1/to8M
-# RpYdZLt1SUmq0/CH4FLqi1f2/mZU8y5GyETqQjyehRjyrd02g6UBQZvR7tkOwMCB
-# 5WDi5iaVxC6X86P+xGeoD3Xy9FTJpgNhx4Y0LZBjR+lJ36UR8yl7zwifYw8CWKO6
-# lUwHHEIAeEt+DzPZ3R1hUlBagK5SZ/XGy9vKpfaRmd1S7cKoaNHhLwdT8Tf9ANTf
-# mtKMztoUcAIhUL2vmNAw03NB9BodLCue4Puhq4cPtqL8PHP7G8d+CnwIniK7Vi5u
-# Ng3uKxIC28Ap0BBybYbWm1Kaa5ITd3uRbhjghtsNHoD3Nndko0SMcm+PQKGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU07FjIfufq8Et194e
+# 6ii3XeN0FukwDQYJKoZIhvcNAQEBBQAEggEAcHaRBXJv4VcLkyRDXRDgtWJJ7Bto
+# GnUPvV2W9nDNKZmBZ3yGdVPVhnRKfy+DD0bvUuiQX7g9BZgVrz3hpbZuLpgAC8Wo
+# kRlrBlwCFWuw02n9VYMrIO6eQWbCgvrz8pSqRKkG86YPZxnK9pH0bfTeIrd14daH
+# XkRoD3r/DApy204DJba2OI71U1tXgHooJWgfgJg4lp3gncVUWTseFmdf/JnDHAfN
+# rhD6omB+QEfFtzOv/yHmf1I9xxPRW8T6a4XIWsOdIPS5Wtx7u39gPT+na2yPhkFy
+# iYfeAhH780IrOFodGIoau9Rq+1GXenhj0CDEOolCAJKQqfBKe6gRf8Wtr6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQ5MzFaMC8GCSqGSIb3DQEJBDEi
-# BCDCpKf8o1He/kGAPYt1lYkaSH9TQCK0hWTZeKJIBqaHzTANBgkqhkiG9w0BAQEF
-# AASCAgAgzXj+V2YLghoPrdHvDJXksKhYrWFGfkNoFj+zJ7s4AEa+ovB4PKDcpW/h
-# pws+fqwtPZLnz7uuF15la5upCDHXXe+zsQwnVLCYXtLk0xZgPHFIw8QP86AWzi8h
-# oqZm/a8l2lZGgunJKSH1OjJLoVy6ZLGCH/RqaMutwTJdghKr7EtNuxu7RLAjJumc
-# SPkm2b9k4rVNPo+/wjobz/8Knq+sqSgj/qSciRyXHSaXavOPQu8hWicQ2CvsZMlk
-# TUcTTWPa35f00KlXl9JwI6e3mnE7JVkvtwW0IihRfYIyyK9FCMglVGGlVmcXfQ6F
-# dlxhQMfgqsKvP/QWnqLmoHDIo8oLPAPnZ3taKdomRFoQ5dfbDxIe8J76CTjuGfoO
-# gPjmNhSmpgpBlHzSKshxUr2ZEKTi6ohZgjCq7Zm1dOHG3QJLoYglwsr17YNxkKtg
-# 2+6DYLYd1D6UJzKxrx2YuKGHE1FEcg2OOzFfXpNZe7KoeurBxkf2Vi31vG6atmVb
-# GXmmXsaIzCz/dVGK022H85PmlksAP+RRXn0ZUN9GF4L9Jzn1jMQiijcI40kwvoYD
-# N1SnwmAjktD3cTMSPJLR3HPzIU46aYeAsvJhJ/ddDfLufyyJNRl803NAwuSZvvZ+
-# W3v70Gx6v5o9T3GYn8CMAv1bMXY36eh2PcOXyZ8fKo5ekQAAZw==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDBaMC8GCSqGSIb3DQEJBDEi
+# BCD18v5eWRFvnZESQwcC1/8qq2VC4gDUASeeb99Z05n1xDANBgkqhkiG9w0BAQEF
+# AASCAgBcD+vNmCkJw+84HvzLWkLOYz3nLYFmr2TTSMINdl8dX6jGHz4PFP1Qfnje
+# Iz2clhIEn5wlDb38abgXiPN6yfIj4ySV55fx5+7OaLxcJVFBToBcgqGQgn8sRlgY
+# 76w3yZErBzUuk0iL8UA5J8BpyUdVWl5HFuhIOQgnCkAIBVSrmKPixU14ZN2ibme0
+# AVQ2XYX87vsV4iK7+asLS5kfYJqoc/p0mGSD+L7OvCtrl5+gtmYr34HZ8dl7nR6R
+# G0jCY6cb+kEnvB2gHrNYePFlaG5kpX+JBl9FcNW21tRaEeXxEDJwxAr+WRoiwlXn
+# 6WMYehTntZgGnhs7zbgvYj16sA0LDCx+j1is6BQX2IH2ILZeoM/SMTVU/vBxAqTO
+# cuvGjagzSy9+crZsnVyQMg3hZoIv1FqnhZFVAZ1fYdDQE3CWku42npae2EgLDkd/
+# Olj1znqinP6S7csoufrnklGqHqD51x1wocGXUY2dc2GXw4QmZ4SM268qKljSllB4
+# M8gpHx01IVVsVsVvuAWrRg7LZ8/EqwLB24epxUEQMNHBcQWWcDVVkWtFhMHEnKaB
+# pl0UCJqUeexGj+BeBSrJHLEQbogKbE6O1/adQQNevepa3UuYIcjMSJlFEzQM0bR3
+# +ag+O/QWkpSYPhiIDzJ6tJ66/xvhqURe+nrEK3teR9r8KrlzDA==
 # SIG # End signature block

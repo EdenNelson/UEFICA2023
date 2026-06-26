@@ -1,16 +1,17 @@
-# STEP 8: AvailableUpdates rollout driver — registry setting (report-only)
+# STEP 8: Cert-update enrollment driver — AvailableUpdates / WinCsFlags reference
 
 > Author: Eden Nelson ([edennelson](https://github.com/EdenNelson))
-> Type: **Native ConfigMgr Registry value setting** (no discovery script) — documentation + values
-> Remediation: **None.** This baseline never writes `AvailableUpdates`.
+> Type: **Script CI** (`Discovery.ps1` + gated `Remediation.ps1`)
+> Remediation: **Enabled when supported.** Runs `WinCsFlags /apply --key F33E0C8E002` only after
+> prerequisite gates pass; never initiates a reboot.
 
 ## What this step is
 
 `AvailableUpdates` is the registry value Windows uses to **drive** each Secure Boot CA 2023
 mitigation. Setting it and running the `Secure-Boot-Update` task (STEP 7) applies a stage at the
-next reboot. Per your decisions, **this baseline only documents and reports** — it does **not** set
-the value. Your separate rollout mechanism (GPO, a managed script, or `aka.ms/GetSecureBoot`
-tooling) writes it.
+next reboot. The current baseline does not author STEP 08 as a native registry-value setting; it uses
+`Discovery.ps1` to verify enrollment state and `Remediation.ps1` to enroll through Microsoft's
+managed `WinCsFlags /apply` path when all prerequisite gates pass.
 
 | Registry value | |
 |---|---|
@@ -28,11 +29,12 @@ tooling) writes it.
 
 > The mitigations are **interlocked** — Windows refuses to apply them out of order.
 
-## Why there is no compliance script here
+## Why discovery does not use AvailableUpdates as the completion signal
 
 `AvailableUpdates` is **consumed and cleared** by the `Secure-Boot-Update` task once it processes a
 stage. A point-in-time read therefore usually shows `0` even on a fully updated device, so it is
-**not a reliable completion signal**. Actual rollout progress is measured by the **outcome** CIs:
+**not a reliable completion signal**. STEP 08 discovery uses durable enrollment state
+(`UEFICA2023Status`) instead. Actual rollout progress is measured by the **outcome** CIs:
 
 - DB + boot manager → **STEP 10**, **STEP 13**
 - KEK → **STEP 9**
@@ -40,7 +42,7 @@ stage. A point-in-time read therefore usually shows `0` even on a fully updated 
 - Revocation → **STEP 15**
 - SVN → **STEP 16**
 
-## How to set each stage (reference — run by your rollout mechanism, not this baseline)
+## Manual stage reference
 
 ```powershell
 # Stage 1 — DB/KEK + boot manager

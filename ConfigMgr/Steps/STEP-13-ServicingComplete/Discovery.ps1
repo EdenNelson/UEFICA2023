@@ -6,7 +6,9 @@
     Confirms the DB + boot manager mitigation (#1 + #2) is fully applied:
     HKLM\...\SecureBoot\Servicing\UEFICA2023Status = 'Updated' (boot manager update is
     corroborated by success event 1799). When not yet complete, distinguishes a
-    reboot-pending state (events 1800/1801) from in-progress or not-started.
+    reboot-pending state from in-progress or not-started. A reboot only counts as pending
+    when the newest 1800/1801 event is AFTER the last boot, so a historical (already
+    satisfied) event does not produce a false RebootRequired.
 
     Registry + event based, so no 64-bit relaunch is required.
 
@@ -25,10 +27,18 @@ function Get-RegValue {
     try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
 }
 
-function Test-EventPresent {
-    param([int[]]$Id)
-    try { return ((@(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = $Id } -MaxEvents 50 -ErrorAction Stop)).Count -gt 0) }
-    catch { return $false }
+function Test-RebootPending {
+    # Events 1800/1801 signal a pending Secure Boot servicing reboot. To avoid false
+    # positives from historical events, the reboot only counts as PENDING when the most
+    # recent 1800/1801 occurred AFTER the last boot (not yet satisfied by a restart).
+    $lastBoot = $null
+    try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
+    $ev = $null
+    try {
+        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) |
+            Sort-Object TimeCreated -Descending | Select-Object -First 1
+    } catch { $null = $_ }
+    return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
 }
 
 $sb = Get-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled'
@@ -41,7 +51,7 @@ $status = [string](Get-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Se
 
 if ($status -eq 'Updated') {
     $result = 'Compliant'
-} elseif (Test-EventPresent -Id @(1800, 1801)) {
+} elseif (Test-RebootPending) {
     $result = 'RebootRequired: reboot needed to complete DB/boot manager servicing'
 } elseif (-not [string]::IsNullOrWhiteSpace($status)) {
     $result = "Pending: UEFICA2023Status=$status"
@@ -54,8 +64,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUEGq+qDoiyPtm8CqcF+EiIAAy
-# TrWgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUXbxHZaMkUL120L25sHs9RHMU
+# SO6gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -195,28 +205,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUuCxkc7xEBs6pJ2dY
-# cWl9aWNeepUwDQYJKoZIhvcNAQEBBQAEggEAcAi7QN0sIg1C0sGoTTvybgh/ovgp
-# QGabQ4kBtzqFGTtiWpdobsoRanBeH2miuwF356Q/py+oBlnpsaMJA7IunfgdpKWj
-# rrCNRveWm16gJv/aueLegeQTHOkfN2yzZ3TA1Akg1c8LrHINOczrO/ZKoxqOFOta
-# 2UPrromCgt6szIDeKwSgEZN0kKUxR3g1eufl1+eXM3v+RzpOxViMS4ZJ6C93IONs
-# fawDT3QsezgMgbRxfEfhPptDuRhvt5vkGltzsSEbY4xJBlCRe2M/5JsyTPIR/fWU
-# HHZEtv3H1W9fvhZ7bbRrBWguSQDHwjWf8JC6BgvbpI0wSzQpzaRm/uSPSqGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUeaZlG00lw5uxSEsr
+# gwsqk19ByjswDQYJKoZIhvcNAQEBBQAEggEA2Q6jPVcS9QUBQQ5/6ZlbiY70Kscr
+# GUXqLoGV+rivHS0uxNQLlVroSJyUqwtaE2Zq5RjCy3tgOwt+fnhl0diBVvlWGDgr
+# LlfB3C6CYNMeOpAJyE+hz3YX9E5yzmNyYq5m2v4TNRWw9s8oavNpdQtMGZimuBHB
+# 77tFjBsgFq4aOpItstRYxM9KExXnQfPnFT+RruLUXMnWjs5qg9a7TVZdabO68s64
+# H1dj/bi9HOXm0Y15k5LVGO2KRK13/QhpArTaApYa3JHIC4vYq+Om5O+4ETQAf449
+# 47k9LidiWJJ5cHo/nG/Iq9NxmCHHXBNVbOzTdyBShaVncO0adkPIXW/2+aGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQyMjNaMC8GCSqGSIb3DQEJBDEi
-# BCBygLnYw4Cwr9JnQ5pbE6lyYeNdVdkXi80r5i6mJpkMQTANBgkqhkiG9w0BAQEF
-# AASCAgBD3l4CSIOk9VHD6qmQT5Yyu2mhMGLMsZgV+/O6EGR9fZC0m6FTI9mXLsok
-# xUsoq1f+Yseqaul2g5EygXzOa5ct8Zv98GgCLRUF39lR2XUqBa9i0hwn6VAD9e0x
-# FbI4YaPSPNlPmOnuX5uSC2P/oVBYn17qFrVZUUH5Y0JZaeeaejWcb8Gq+bXX81mq
-# EvEv9MncUX1jRZxUB92HcsLymSFJ/E1rsafon+prsWfCIS8pTy+jrcET7CydT/Ll
-# QQUVf92Kayxpg2/4GRx/23MPbFajTU7QwD04Bqqr8Motz7iMhAyABkX4oh3Nf3ot
-# fH4A0pnAN6DNLBqRLGf/6hsU/DEdtBiND+Q5ce+VQb0Bm6xyW4qeAS6Qm1n5IhAF
-# VD+cvR2RiCdh3ffrN+4qlt5AtQWkEFiP5tbAg7hkId8O7Ihx2ivXiVl0FBECowwh
-# EceAirpbsrBMGnfShuEC7uk7EeHjUhMHgi+LECamFPPypbmHKTqweY8AT8NIRDIF
-# ZKIYhYrsk8w1VCrsThk1fxJs08SWMzKPjlzAkJuijexCDC8jzkOkLT9/2avXcxgD
-# fC9Zd/aE2QgunQ80iDFyAAsjRsXar51Udl5f3uwQCJv+LcZhKgbWjnL5kRLuPjer
-# pYii6r80sv2dkGrOxA1FoXbtDuCcTaZp7OHMCazQoyNFsvGRNw==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDBaMC8GCSqGSIb3DQEJBDEi
+# BCBeuSARtQ+JfLDIQd58f2R2O6vW/6EyfZJqv8nvgcnydjANBgkqhkiG9w0BAQEF
+# AASCAgAPlYS/rMc5p906B7dY9txcMTCSOWVZnQ1nfvopW1BpfTKgSlaxm8eGq+wv
+# 2KRHgV7u/UqU/tzpyI5qg7curXz9LL4okrMvLHMk3Stxex3crpbLDmJOvGZQgAUH
+# LHMb/rcanWK1gFTQ2tminf6VYr2fuCldVXv9Z2/8Li8tBAHY364pOwV4Bj9mzNno
+# Ygn8GLYlqGV6+RTnfIaolDZiiQcMWIBLwMld6umKHh4ks+aTDOBxhR8LRg9OOs6a
+# Q9OQqpWYTklKRm+UkPHVMdEdqs6ij5Q8SFXuoV6zsCuvudAitrirLnon+770ZHDo
+# D5m1IscKZnhAP5392uUthQcrIVAzAp8QY11Mzl4UWjdeoU3F9Hx6967Y9L7yVL/p
+# 8cQV52F7dHIdOBsitxY3PCOH1PhhWYuaaHHgLqbY9EMeFwkJ+1pcxX4gyTJl5oHp
+# CpIuUFphYUSQaIqLCz9ZiJfTntyc3H2SejhBdJeOZn9pdOMPKYjxHerLSr8SA6M6
+# AgW4cBwaC0OHPi68Speh1hbyJr/4BmtR+cvB/J3YL8Rn2dDaJoE23sZ1QfHcjQ2W
+# //MOblMGLo8RP0/SCUL1v79NoZhCpZo8ZhqAgHLFrxHptLAyAnkQ8G6PIrmDjIhz
+# 4cOa0i8sxvESlbuID9xPKbZN1HjVWkNFxh15S5xEcJIML8nlYw==
 # SIG # End signature block

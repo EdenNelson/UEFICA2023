@@ -1,25 +1,29 @@
 ﻿<#
 .SYNOPSIS
-    Builds the "UEFI CA 2023 - Secure Boot Rollout" Configuration Baseline and its 17
-    script-based Configuration Items in ConfigMgr, then exports an importable .cab.
+    Builds the "UEFI CA 2023 - Secure Boot Rollout" Configuration Baseline and its 18
+    script-based Configuration Items directly in ConfigMgr.
 
 .DESCRIPTION
     Reads the per-step folders under -StepsPath and, for each, creates a Windows OS
-    Configuration Item whose compliance rule is "the script value Equals 'Compliant'",
-    with the matching Discovery.ps1 as the discovery script and (where present)
-    Remediation.ps1 as the remediation script. The CIs are added to a new Configuration
-    Baseline and the whole set is exported to .cab for portability.
+    Configuration Item scoped to Windows 10/11 client platforms. Each CI uses a real
+    per-step description, a script setting whose compliance rule is "the script value
+    Equals 'Compliant'", the matching Discovery.ps1 as the discovery script, and
+    (where present) Remediation.ps1 as the remediation script. The CIs are added to the
+    Configuration Baseline directly in the site.
 
-    ConfigMgr reality: the ConfigurationManager module can CREATE a CI shell
-    (New-CMConfigurationItem) and a baseline, but it has NO cmdlet to attach a
-    script-based setting + rule. That requires assigning the CI's SDMPackageXML through
-    the SMS provider. This script does that injection by default and, if it cannot (older
-    site build, permissions, schema differences), it falls back to creating the shell and
-    writing precise console-authoring steps to Export\Console-Authoring-Steps.md so you
-    are never left with a broken or half-built object.
+    The builder uses supported ConfigurationManager cmdlets to add each script setting
+    and value rule to the CI. It no longer mutates SDMPackageXML directly.
 
-    STEP 8 (AvailableUpdates) is intentionally NOT created here — it is a report-only
-    registry/driver document (Steps\STEP-08-AvailableUpdates\Setting.md).
+    Re-running is an idempotent IN-PLACE UPDATE: an existing CI's script setting is updated
+    with Set-CMComplianceSettingScript and its description with Set-CMConfigurationItem. That
+    bumps the CI to a NEW REVISION while PRESERVING its CI_ID and compliance history. Because
+    the baselines reference their member CIs as "always use the latest revision", deployed
+    clients pick up the new script content on the next evaluation with no baseline edits and
+    no history reset - so shipping a script revision is just: re-sign, then re-run the builder.
+
+    STEP 8 (AvailableUpdates) is the cert-update enrollment driver CI: its Discovery
+    reports enrollment state and its Remediation runs WinCsFlags /apply behind the
+    fail-closed entry-safety gate. (Setting.md remains as the AvailableUpdates reference.)
 
     Author: Eden Nelson (https://github.com/EdenNelson)
 
@@ -34,9 +38,6 @@
 
 .PARAMETER StepsPath
     Path to the Steps folder. Defaults to ..\Steps relative to this script.
-
-.PARAMETER ExportPath
-    Folder for the exported .cab files and the authoring manifest. Defaults to .\Export.
 
 .PARAMETER ScaffoldOnly
     Create empty CI shells + the baseline and write console-authoring steps, without
@@ -65,36 +66,39 @@ param(
     [string]$StepsPath = (Join-Path $PSScriptRoot '..\Steps'),
 
     [Parameter()]
-    [string]$ExportPath = (Join-Path $PSScriptRoot 'Export'),
-
-    [Parameter()]
     [switch]$ScaffoldOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$ProjectPrefix = $BaselineName
 
 # ---------------------------------------------------------------------------
-# CI manifest — ordered. Each entry maps a step folder to a CI. STEP 08 is a
-# documentation/registry driver and is intentionally excluded.
+# CI manifest — ordered. Each entry maps a step folder to a CI. STEP 08 is the
+# cert-update enrollment driver (Discovery + Remediation: WinCsFlags /apply, gated).
+# Remediation.ps1 is auto-attached per step where present (07, 08, 14, 15, 17).
 # ---------------------------------------------------------------------------
 $CIManifest = @(
-    @{ Step = 1;  Folder = 'STEP-01-PatchableBuild';            Name = 'STEP 01: Patchable Windows build' }
-    @{ Step = 2;  Folder = 'STEP-02-UefiBooted';               Name = 'STEP 02: UEFI booted' }
-    @{ Step = 3;  Folder = 'STEP-03-SecureBootEnabled';        Name = 'STEP 03: Secure Boot enabled' }
-    @{ Step = 4;  Folder = 'STEP-04-DeviceEligible';           Name = 'STEP 04: Device eligible for mitigations' }
-    @{ Step = 5;  Folder = 'STEP-05-NoIncompatibleBootSoftware'; Name = 'STEP 05: No incompatible boot software' }
-    @{ Step = 6;  Folder = 'STEP-06-UpdateReadiness';          Name = 'STEP 06: Update readiness' }
-    @{ Step = 7;  Folder = 'STEP-07-SecureBootUpdateTask';     Name = 'STEP 07: Secure-Boot-Update task enabled' }
-    @{ Step = 9;  Folder = 'STEP-09-KEK2023';                  Name = 'STEP 09: KEK 2023 updated' }
-    @{ Step = 10; Folder = 'STEP-10-DB-WindowsUEFICA2023';     Name = 'STEP 10: DB updated (Windows UEFI CA 2023)' }
-    @{ Step = 11; Folder = 'STEP-11-DB-MicrosoftUEFICA2023';   Name = 'STEP 11: DB updated 3P (Microsoft UEFI CA 2023)' }
-    @{ Step = 12; Folder = 'STEP-12-DB-OptionROM2023';         Name = 'STEP 12: Option ROM 3P (Microsoft Option ROM UEFI CA 2023)' }
-    @{ Step = 13; Folder = 'STEP-13-ServicingComplete';        Name = 'STEP 13: Servicing complete' }
-    @{ Step = 14; Folder = 'STEP-14-BitLockerKeySafeguarded';  Name = 'STEP 14: BitLocker recovery key safeguarded' }
-    @{ Step = 15; Folder = 'STEP-15-RevocationApplied';        Name = 'STEP 15: Revocation applied' }
-    @{ Step = 16; Folder = 'STEP-16-SVNApplied';               Name = 'STEP 16: SVN applied' }
-    @{ Step = 17; Folder = 'STEP-17-NoBlockingErrors';         Name = 'STEP 17: No blocking errors or progress stalls' }
-    @{ Step = 18; Folder = 'STEP-18-RebootStatus';             Name = 'STEP 18: Reboot status' }
+    @{ Step = 1;  Folder = 'STEP-01-PatchableBuild';             Name = 'STEP 01: Patchable Windows build'; Description = 'Tests whether this Windows 10/11 client is on a supported build and at the July 8 2025 or later servicing floor. Noncompliant values identify UnsupportedOS or PatchRequired. Fix by upgrading to a supported Windows 10/11 release or installing the required cumulative update; this CI does not patch or reboot.' }
+    @{ Step = 2;  Folder = 'STEP-02-UefiBooted';                 Name = 'STEP 02: UEFI booted'; Description = 'Tests whether the device booted in native UEFI mode. Noncompliant values mean the device is using legacy BIOS/CSM or firmware mode could not be verified. Fix by converting or rebuilding the device for UEFI boot and validating firmware inventory; there is no safe client remediation.' }
+    @{ Step = 3;  Folder = 'STEP-03-SecureBootEnabled';          Name = 'STEP 03: Secure Boot enabled'; Description = 'Tests whether Secure Boot is enabled. Noncompliant values mean Secure Boot is disabled or cannot be read. Fix in firmware or platform management after validating boot files and recovery readiness; this CI does not change firmware settings.' }
+    @{ Step = 4;  Folder = 'STEP-04-DeviceEligible';             Name = 'STEP 04: Device eligible for mitigations'; Description = 'Tests built-in eligibility blockers such as unsupported architecture, blocked virtualization, or firmware-class exceptions. Noncompliant values identify the blocker. Fix by moving the device to supported Windows 10/11 client hardware or applying the required OEM/firmware guidance; no automatic remediation is available.' }
+    @{ Step = 5;  Folder = 'STEP-05-NoIncompatibleBootSoftware'; Name = 'STEP 05: No incompatible boot software'; Description = 'Tests for known incompatible boot or full-disk-encryption software that can block or break Secure Boot CA 2023 rollout. Noncompliant values name the detected product. Fix by upgrading, replacing, or removing that software before continuing; remediation is intentionally manual.' }
+    @{ Step = 6;  Folder = 'STEP-06-UpdateReadiness';            Name = 'STEP 06: Update readiness'; Description = 'Pre-flight readiness for Secure Boot servicing, reported as two independent settings so the failing rule names the cause: a pending OS reboot that could stall servicing, and EFI System Partition free space. See each setting for the specific finding and fix. Report-only; this CI never reboots.'; Settings = @(
+        @{ SettingName = 'Pending reboot'; DiscoveryFile = 'Discovery.PendingReboot.ps1'; RuleLabel = 'No pending OS reboot'; Description = 'Tests for a pre-existing OS pending-reboot (CBS / Windows Update / PendingFileRenameOperations) that can stall the Secure-Boot-Update servicing task before it starts. RebootRequired means an OS reboot is pending - reboot through normal maintenance; this CI never reboots. Distinct from STEP 18 (a servicing reboot to finish an applied change).' }
+        @{ SettingName = 'ESP free space'; DiscoveryFile = 'Discovery.EspHeadroom.ps1'; RuleLabel = 'ESP free space'; Description = 'Tests EFI System Partition free space (the boot manager update writes here). "Blocked: ESP low free space" means the ESP is below the required threshold - free or repair ESP space. Returns Compliant when the ESP cannot be determined, so it never false-flags.' }
+    ) }
+    @{ Step = 7;  Folder = 'STEP-07-SecureBootUpdateTask';       Name = 'STEP 07: Secure-Boot-Update task enabled'; Description = 'Tests whether the Microsoft Secure-Boot-Update scheduled task exists and can run. Noncompliant values report TaskMissing or TaskDisabled. Remediation enables or recreates the task without rebooting; if it still fails, repair the Windows servicing task registration.' }
+    @{ Step = 8;  Folder = 'STEP-08-AvailableUpdates';           Name = 'STEP 08: Cert-update enrollment (driver)'; Description = 'Tests whether UEFI CA 2023 enrollment has started through UEFICA2023Status. NotEnrolled means the managed cert update has not begun. Remediation runs WinCsFlags /apply only after prerequisite gates pass; follow any Skipped reason, and reboot only when later CIs report RebootRequired.' }
+    @{ Step = 9;  Folder = 'STEP-09-KEK2023';                    Name = 'STEP 09: KEK 2023 updated'; Description = 'Tests the firmware KEK variable for Microsoft Corporation KEK 2K CA 2023. NotUpdated means the first rollout stage has not reached firmware. Fix by completing STEP 08 enrollment, ensuring the servicing task runs, and rebooting if a reboot is pending; persistent failure may need OEM firmware support.' }
+    @{ Step = 10; Folder = 'STEP-10-DB-WindowsUEFICA2023';       Name = 'STEP 10: DB updated (Windows UEFI CA 2023)'; Description = 'Tests the firmware DB variable for Windows UEFI CA 2023. NotUpdated means updated Windows boot trust is not present. Fix by completing enrollment and servicing task execution, then reboot when RebootRequired is reported; investigate OS servicing or firmware if it remains missing.' }
+    @{ Step = 11; Folder = 'STEP-11-DB-MicrosoftUEFICA2023';     Name = 'STEP 11: DB updated 3P (Microsoft UEFI CA 2023)'; Description = 'Tests third-party UEFI CA transition when the device trusts Microsoft Corporation UEFI CA 2011. NotUpdated means Microsoft UEFI CA 2023 is missing from DB. Fix through the STEP 08 rollout path and reboot if pending; confirm device firmware and third-party boot requirements before revocation.' }
+    @{ Step = 12; Folder = 'STEP-12-DB-OptionROM2023';           Name = 'STEP 12: Option ROM 3P (Microsoft Option ROM UEFI CA 2023)'; Description = 'Tests whether Microsoft Option ROM UEFI CA 2023 is present when third-party Option ROM trust is needed. NotUpdated means Option ROM trust has not migrated. Fix through enrollment, servicing task execution, and any required reboot; investigate firmware or adapter Option ROM dependencies if blocked.' }
+    @{ Step = 13; Folder = 'STEP-13-ServicingComplete';          Name = 'STEP 13: Servicing complete'; Description = 'Tests whether the first Secure Boot CA 2023 servicing stage completed and is not merely waiting on a stale event. Pending or NotStarted values mean the update has not finished. If the value says RebootRequired, reboot the device; otherwise complete enrollment/task execution and review servicing events.' }
+    @{ Step = 14; Folder = 'STEP-14-BitLockerKeySafeguarded';    Name = 'STEP 14: BitLocker recovery key safeguarded'; Description = 'Tests whether a BitLocker-protected OS drive has a RecoveryPassword protector before irreversible revocation. RecoveryKeyMissing means recovery is not locally available. Remediation adds a recovery-password protector and attempts AD DS/Entra escrow; confirm escrow server-side before revocation.' }
+    @{ Step = 15; Folder = 'STEP-15-RevocationApplied';          Name = 'STEP 15: Revocation applied'; Description = 'Tests whether DBX contains Windows Production PCA 2011, proving revocation is applied. NotRevoked means the irreversible stage is not complete. Remediation stages AvailableUpdates=0x280 only after all prior gates pass; if RebootRequired is returned, reboot to finalize the revocation/SVN stage.' }
+    @{ Step = 16; Folder = 'STEP-16-SVNApplied';                 Name = 'STEP 16: SVN applied'; Description = 'Tests whether the Secure Version Number anti-rollback stage was recorded. NotApplied means SVN has not completed. Fix by allowing STEP 15 remediation to stage 0x280, running the servicing task, and rebooting if RebootRequired is reported; persistent gaps require event/firmware review.' }
+    @{ Step = 17; Folder = 'STEP-17-NoBlockingErrors';           Name = 'STEP 17: No blocking errors or progress stalls'; Description = 'Tests Secure Boot servicing blocker signals such as MissingKEK, KnownIssue, FirmwareError, Backoff, or HighConfidenceOptOut. Remediation clears HighConfidenceOptOut only when entry gates pass. Other blockers require OEM firmware, servicing repair, or manual triage before continuing.' }
+    @{ Step = 18; Folder = 'STEP-18-RebootStatus';               Name = 'STEP 18: Reboot status'; Description = 'Tests for current Secure Boot servicing reboot-required events newer than the last boot. RebootRequired means firmware changes are staged but not finalized. Fix by rebooting the device through your normal maintenance process; this baseline never initiates a reboot.' }
 )
 
 # ---------------------------------------------------------------------------
@@ -102,79 +106,227 @@ $CIManifest = @(
 # ---------------------------------------------------------------------------
 $StepsPath = (Resolve-Path $StepsPath).Path
 foreach ($ci in $CIManifest) {
-    $folder = Join-Path $StepsPath $ci.Folder
-    $ci.DiscoveryPath   = Join-Path $folder 'Discovery.ps1'
-    $remediation        = Join-Path $folder 'Remediation.ps1'
-    $ci.RemediationPath = if (Test-Path $remediation) { $remediation } else { $null }
-    if (-not (Test-Path $ci.DiscoveryPath)) {
-        throw "Discovery script not found for $($ci.Name): $($ci.DiscoveryPath)"
+    $folder    = Join-Path $StepsPath $ci.Folder
+    $ci.CIName = "$ProjectPrefix - $($ci.Name)"
+    if ($ci.Settings) {
+        # Multi-setting CI: one setting (+ value rule) per sub-check, so the FAILING RULE itself
+        # names the cause in the compliance report (the report surfaces the rule, not the returned
+        # token - design invariant #3). STEP 06 uses this to separate pending-reboot from ESP space.
+        $ci.SettingSpecs = @(foreach ($s in $ci.Settings) {
+            $disco = Join-Path $folder $s.DiscoveryFile
+            if (-not (Test-Path $disco)) { throw "Discovery script not found for $($ci.Name) / $($s.SettingName): $disco" }
+            @{
+                SettingName     = $s.SettingName
+                Description     = $s.Description
+                DiscoveryPath   = $disco
+                RemediationPath = $null
+                RuleName        = "$($ci.Name): $($s.RuleLabel) - Equals Compliant"
+            }
+        })
+    } else {
+        $disco = Join-Path $folder 'Discovery.ps1'
+        if (-not (Test-Path $disco)) { throw "Discovery script not found for $($ci.Name): $disco" }
+        $rem = Join-Path $folder 'Remediation.ps1'
+        $ci.SettingSpecs = @(@{
+            SettingName     = 'Compliance value'
+            Description     = $ci.Description
+            DiscoveryPath   = $disco
+            RemediationPath = if (Test-Path $rem) { $rem } else { $null }
+            RuleName        = "$($ci.Name) - Equals Compliant"
+        })
     }
 }
 
-if (-not (Test-Path $ExportPath)) {
-    New-Item -ItemType Directory -Path $ExportPath -Force | Out-Null
+# ---------------------------------------------------------------------------
+# Reboot-variant CI (the ONLY new CI). Lives outside Steps\ so the main-baseline
+# sweep never picks it up; it is added to the reboot baseline only. Discovery flags a
+# pending finalize reboot; Remediation requests a ConfigMgr-coordinated restart.
+# ---------------------------------------------------------------------------
+$RebootFolder = Join-Path $PSScriptRoot '..\RebootVariant\CoordinatedReboot'
+$RebootCI = @{
+    Step            = 99
+    Name            = 'Coordinated reboot (finalize, maintenance window)'
+    Description     = 'Reboot-variant CI only. When a staged Secure Boot stage is waiting on a restart to finalize (UEFICA2023Status present and a fresh 1800/1801 servicing reboot pending), remediation requests a ConfigMgr-coordinated restart via the client Reboot Coordinator. It honors the maintenance window (deploy with Allow remediation outside MW = Off) and defers if a deployment is installing. Never a forced reboot.'
+    DiscoveryPath   = (Join-Path $RebootFolder 'Discovery.ps1')
+    RemediationPath = (Join-Path $RebootFolder 'Remediation.ps1')
 }
+$RebootCI.CIName = "$ProjectPrefix - $($RebootCI.Name)"
+foreach ($p in @($RebootCI.DiscoveryPath, $RebootCI.RemediationPath)) {
+    if (-not (Test-Path $p)) { throw "Reboot-variant script not found: $p" }
+}
+$RebootCI.SettingSpecs = @(@{
+    SettingName     = 'Compliance value'
+    Description     = $RebootCI.Description
+    DiscoveryPath   = $RebootCI.DiscoveryPath
+    RemediationPath = $RebootCI.RemediationPath
+    RuleName        = "$($RebootCI.Name) - Equals Compliant"
+})
+
+# Baseline names. CIs are SHARED across these baselines; only the reboot CI is reboot-only,
+# and Ship Readiness reuses just the action-required steps.
+$MainBaselineName   = $BaselineName
+$RebootBaselineName = "$BaselineName (Reboot - Maintenance Window)"
+$ShipBaselineName   = "$BaselineName (Ship Readiness)"
+$AllBaselineNames   = @($MainBaselineName, $RebootBaselineName, $ShipBaselineName)
+$ShipReadinessSteps = @(1, 2, 3, 4, 5, 6, 18)
 
 # ---------------------------------------------------------------------------
-# SDMPackageXML digest for a single PowerShell script setting + value rule.
-# NOTE: validated against ConfigMgr Current Branch digest schema. If your site
-# rejects the digest, re-run with -ScaffoldOnly and follow the console steps.
+# Add ONE ConfigMgr-supported PowerShell script setting + its "Equals Compliant" value
+# rule, from a setting spec (SettingName, Description, DiscoveryPath, RemediationPath, RuleName).
+# A CI may have several such settings (e.g. STEP 06), each its own independently-reported rule.
 # ---------------------------------------------------------------------------
-function New-ScriptSettingDigest {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+function Add-UefiCaScriptSetting {
     param(
-        [Parameter(Mandatory)][string]$DisplayName,
-        [Parameter(Mandatory)][string]$Description,
-        [Parameter(Mandatory)][string]$DiscoveryScript,
-        [string]$RemediationScript,
-        [Parameter(Mandatory)][string]$ScopeId,
-        [Parameter(Mandatory)][string]$CILogicalName,
-        [Parameter(Mandatory)][string]$SettingLogicalName
+        [Parameter(Mandatory)][object]$ConfigurationItem,
+        [Parameter(Mandatory)][hashtable]$Spec
     )
 
-    $remediate = -not [string]::IsNullOrEmpty($RemediationScript)
-    $discoveryCData = "<![CDATA[$DiscoveryScript]]>"
-    $remediationXml = ''
-    if ($remediate) {
-        $remediationXml = @"
-          <RemediationScript Language="PowerShell"><![CDATA[$RemediationScript]]></RemediationScript>
-"@
+    $params = @{
+        InputObject              = $ConfigurationItem
+        Name                     = $Spec.SettingName
+        Description              = $Spec.Description
+        DataType                 = 'String'
+        DiscoveryScriptLanguage  = 'PowerShell'
+        DiscoveryScriptFile      = $Spec.DiscoveryPath
+        Is64Bit                  = $true
+        ValueRule                = $true
+        RuleName                 = $Spec.RuleName
+        RuleDescription          = "Compliant when the discovery script returns 'Compliant'. See the setting description for what is tested and how to fix a non-compliant result."
+        ExpectedValue            = @('Compliant')
+        ExpressionOperator       = 'IsEquals'
+        NoncomplianceSeverity    = 'Warning'
+        ReportNoncompliance      = $true
+        ErrorAction              = 'Stop'
     }
 
-    @"
-<DesiredConfigurationDigest xmlns="http://schemas.microsoft.com/SystemCenterConfigurationManager/2009/07/10/DesiredConfiguration">
-  <OperatingSystem LogicalName="$CILogicalName" Version="1">
-    <Annotation xmlns="http://schemas.microsoft.com/SystemCenterConfigurationManager/2009/06/14/Rules">
-      <DisplayName Text="$([System.Security.SecurityElement]::Escape($DisplayName))" />
-      <Description Text="$([System.Security.SecurityElement]::Escape($Description))" />
-    </Annotation>
-    <Settings xmlns="http://schemas.microsoft.com/SystemCenterConfigurationManager/2009/06/14/Rules">
-      <RootComplexSetting>
-        <SimpleSetting LogicalName="$SettingLogicalName" DataType="String">
-          <ScriptDiscoverySource Is64Bit="true">
-            <DiscoveryScript Language="PowerShell">$discoveryCData</DiscoveryScript>
-$remediationXml
-          </ScriptDiscoverySource>
-        </SimpleSetting>
-      </RootComplexSetting>
-    </Settings>
-    <Rules xmlns="http://schemas.microsoft.com/SystemCenterConfigurationManager/2009/06/14/Rules">
-      <Rule id="$ScopeId/$SettingLogicalName-Compliant" Severity="Warning" NonComplianceWhenRemediated="$($remediate.ToString().ToLower())">
-        <Annotation>
-          <DisplayName Text="$([System.Security.SecurityElement]::Escape($DisplayName)) equals Compliant" />
-        </Annotation>
-        <Expression>
-          <Operator>Equals</Operator>
-          <Operands>
-            <SettingReference SettingLogicalName="$SettingLogicalName" DataType="String" Method="Value" />
-            <ConstantValue Value="Compliant" DataType="String" />
-          </Operands>
-        </Expression>
-      </Rule>
-    </Rules>
-  </OperatingSystem>
-</DesiredConfigurationDigest>
-"@
+    if ($Spec.RemediationPath) {
+        $params.Remediate                 = $true
+        $params.RemediationScriptLanguage = 'PowerShell'
+        $params.RemediationScriptFile     = $Spec.RemediationPath
+    }
+
+    Add-CMComplianceSettingScript @params | Out-Null
+}
+
+# ---------------------------------------------------------------------------
+# Update ONE existing script setting IN PLACE (supported cmdlet) from a setting spec.
+# Set-CMComplianceSettingScript replaces the discovery (and remediation) script of the named
+# setting, creating a new CI revision while keeping the same CI_ID and the existing value rule
+# (the rule references the setting, so it is preserved). If the setting does not exist yet,
+# fall back to Add-UefiCaScriptSetting to create it - rule and all.
+# ---------------------------------------------------------------------------
+function Set-UefiCaScriptSetting {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param(
+        [Parameter(Mandatory)][object]$ConfigurationItem,
+        [Parameter(Mandatory)][hashtable]$Spec
+    )
+
+    $params = @{
+        InputObject             = $ConfigurationItem
+        SettingName             = $Spec.SettingName
+        Description             = $Spec.Description
+        DiscoveryScriptLanguage = 'PowerShell'
+        DiscoveryScriptFile     = $Spec.DiscoveryPath
+        Is64Bit                 = $true
+        ErrorAction             = 'Stop'
+    }
+
+    if ($Spec.RemediationPath) {
+        $params.RemediationScriptLanguage = 'PowerShell'
+        $params.RemediationScriptFile     = $Spec.RemediationPath
+    }
+
+    try {
+        Set-CMComplianceSettingScript @params | Out-Null
+    } catch {
+        Write-Warning "    In-place update of setting '$($Spec.SettingName)' failed; adding it instead: $_"
+        Add-UefiCaScriptSetting -ConfigurationItem $ConfigurationItem -Spec $Spec
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Create a fresh CI with its supported platforms and ALL of its script settings.
+# Used for brand-new CIs and when an existing CI's setting STRUCTURE changed (ConfigMgr
+# cannot restructure a CI's settings in place, so that one CI is rebuilt). Returns the CI_ID.
+# ---------------------------------------------------------------------------
+function New-UefiCaCiWithSettings {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '')]
+    param(
+        [Parameter(Mandatory)][hashtable]$Ci,
+        [Parameter(Mandatory)][object[]]$SupportedPlatform,
+        [switch]$NoScript
+    )
+
+    $newCi = New-CMConfigurationItem -CreationType WindowsOS -Name $Ci.CIName -Description $Ci.Description
+    $newCi = Set-UefiCaSupportedPlatform -ConfigurationItem $newCi -SupportedPlatform $SupportedPlatform
+    Write-Host '    Supported platforms set: Windows 10/11 clients only' -ForegroundColor Green
+
+    if (-not $NoScript) {
+        foreach ($spec in $Ci.SettingSpecs) {
+            try {
+                Add-UefiCaScriptSetting -ConfigurationItem $newCi -Spec $spec
+                Write-Host "    Setting + value rule added: $($spec.SettingName)" -ForegroundColor Green
+            } catch {
+                Write-Warning "    Setting creation failed ($($spec.SettingName)) for $($Ci.CIName): $_"
+                Write-Warning '    Attach the script via Console-Authoring-Steps.md.'
+            }
+        }
+    }
+
+    return $newCi.CI_ID
+}
+
+# ---------------------------------------------------------------------------
+# Restrict generated Windows OS CIs to Windows 10 and Windows 11 clients.
+# ---------------------------------------------------------------------------
+function Get-UefiCaSupportedPlatform {
+    $wanted = @(
+        @{ OSName = 'Win NT'; OSPlatform = 'x64';   OSMinVersion = '10.00.0000.0';  OSMaxVersion = '10.00.19999.9999'; DisplayText = 'Windows 10 x64 clients' },
+        @{ OSName = 'Win NT'; OSPlatform = 'I386';  OSMinVersion = '10.00.0000.0';  OSMaxVersion = '10.00.19999.9999'; DisplayText = 'Windows 10 x86 clients' },
+        @{ OSName = 'Win NT'; OSPlatform = 'ARM64'; OSMinVersion = '10.00.0000.0';  OSMaxVersion = '10.00.19999.9999'; DisplayText = 'Windows 10 ARM64 clients' },
+        @{ OSName = 'Win NT'; OSPlatform = 'x64';   OSMinVersion = '10.00.22000.0'; OSMaxVersion = '10.00.99999.9999'; DisplayText = 'Windows 11 x64 clients' },
+        @{ OSName = 'Win NT'; OSPlatform = 'ARM64'; OSMinVersion = '10.00.22000.0'; OSMaxVersion = '10.00.99999.9999'; DisplayText = 'Windows 11 ARM64 clients' }
+    )
+
+    $allPlatforms = @(Get-CMSupportedPlatform -Fast)
+    foreach ($item in $wanted) {
+        $platform = @(
+            $allPlatforms | Where-Object {
+                $_.OSName -eq $item.OSName -and
+                $_.OSPlatform -eq $item.OSPlatform -and
+                $_.OSMinVersion -eq $item.OSMinVersion -and
+                $_.OSMaxVersion -eq $item.OSMaxVersion
+            } | Select-Object -First 1
+        )
+        if (-not $platform) {
+            throw "Required ConfigMgr supported platform not found: $($item.DisplayText) [$($item.OSPlatform) $($item.OSMinVersion)-$($item.OSMaxVersion)]"
+        }
+        $platform[0]
+    }
+}
+
+function Set-UefiCaSupportedPlatform {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param(
+        [Parameter(Mandatory)][object]$ConfigurationItem,
+        [Parameter(Mandatory)][object[]]$SupportedPlatform
+    )
+
+    $null = Set-CMCISupportedPlatform -InputObject $ConfigurationItem `
+        -DefineVersionManually `
+        -VersionMajor 10 `
+        -VersionMinor 0 `
+        -VersionBuild 0 `
+        -ServicePackMajor 0 `
+        -ServicePackMinor 0 `
+        -ErrorAction Stop
+
+    $freshCi = Get-CMConfigurationItem -Name $ConfigurationItem.LocalizedDisplayName -Fast -ErrorAction Stop
+    $null = Set-CMCISupportedPlatform -InputObject $freshCi -AddSupportedPlatform $SupportedPlatform -ErrorAction Stop
+
+    Get-CMConfigurationItem -Name $ConfigurationItem.LocalizedDisplayName -Fast -ErrorAction Stop
 }
 
 # ---------------------------------------------------------------------------
@@ -190,17 +342,22 @@ function Write-ConsoleAuthoringStep {
     [void]$md.AppendLine('logged on user credentials = No** and **Run as 64-bit = Yes**. Add a Compliance')
     [void]$md.AppendLine('Rule: the value returned **Equals** `Compliant`. Where a remediation script is')
     [void]$md.AppendLine('listed, paste it and tick **Run the specified remediation script when this setting')
-    [void]$md.AppendLine('is noncompliant**. Do **not** enable remediation on any other rule.')
+    [void]$md.AppendLine('is noncompliant**. Enable remediation ONLY on the steps that list a Remediation script below.')
+    [void]$md.AppendLine('Supported platforms: select Windows 10 and Windows 11 client platforms only.')
     [void]$md.AppendLine('')
     foreach ($i in $Items) {
-        [void]$md.AppendLine("## $($i.Name)")
-        [void]$md.AppendLine("- Discovery: ``$($i.DiscoveryPath)``")
-        if ($i.RemediationPath) { [void]$md.AppendLine("- Remediation: ``$($i.RemediationPath)`` (enable remediation)") }
-        else { [void]$md.AppendLine('- Remediation: none (report-only)') }
-        [void]$md.AppendLine('- Rule: value Equals `Compliant`')
+        [void]$md.AppendLine("## $($i.CIName)")
+        [void]$md.AppendLine("- Description: $($i.Description)")
+        foreach ($s in $i.SettingSpecs) {
+            [void]$md.AppendLine("- Setting **$($s.SettingName)**")
+            [void]$md.AppendLine("  - Discovery: ``$($s.DiscoveryPath)``")
+            if ($s.RemediationPath) { [void]$md.AppendLine("  - Remediation: ``$($s.RemediationPath)`` (enable remediation)") }
+            else { [void]$md.AppendLine('  - Remediation: none (report-only)') }
+            [void]$md.AppendLine("  - Rule: ``$($s.RuleName)`` -> value Equals ``Compliant``")
+        }
         [void]$md.AppendLine('')
     }
-    $out = Join-Path $ExportPath 'Console-Authoring-Steps.md'
+    $out = Join-Path $PSScriptRoot 'Console-Authoring-Steps.md'
     $md.ToString() | Out-File -FilePath $out -Encoding UTF8 -Force
     Write-Host "Wrote console authoring steps: $out" -ForegroundColor Cyan
 }
@@ -217,13 +374,47 @@ function Connect-CMSite {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Create or update a Configuration Baseline and set its member CIs.
+# ---------------------------------------------------------------------------
+function Set-UefiCaBaseline {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Description,
+        [int[]]$CIIds
+    )
+    if (-not $PSCmdlet.ShouldProcess($Name, 'Create/update Configuration Baseline')) { return }
+    $bl = Get-CMBaseline -Name $Name -ErrorAction SilentlyContinue
+    if (-not $bl) { $null = New-CMBaseline -Name $Name -Description $Description }
+
+    if ($CIIds.Count -eq 0) {
+        Write-Warning "  Baseline '$Name' has no CIs to add."
+        return
+    }
+
+    # Set membership idempotently: reset the OS CI members, then add exactly the manifest's CIs.
+    # With in-place CI updates the CI_IDs are now STABLE across rebuilds, so a plain re-add would try
+    # to add CIs that are already members; clearing first makes every re-run deterministic and avoids
+    # duplicate-member errors. This bumps only the BASELINE revision - member CI revisions and per-CI
+    # compliance history are unaffected, and members are still tracked at their latest revision.
+    try {
+        if ($bl) { $null = Set-CMBaseline -Name $Name -ClearOSConfigurationItem -ErrorAction Stop }
+        $null = Set-CMBaseline -Name $Name -AddOSConfigurationItem $CIIds -ErrorAction Stop
+    } catch {
+        Write-Warning "  Baseline '$Name' membership update FAILED ($($CIIds.Count) CIs): $_"
+        return
+    }
+    Write-Host "  Baseline ready: $Name ($($CIIds.Count) CIs)" -ForegroundColor Green
+}
+
 # ===========================================================================
 # MAIN
 # ===========================================================================
 Write-Host "Building baseline '$BaselineName' from $StepsPath" -ForegroundColor Cyan
 
 # Always emit the authoring manifest so a hands-on path is available.
-Write-ConsoleAuthoringStep -Items $CIManifest
+Write-ConsoleAuthoringStep -Items (@($CIManifest) + $RebootCI)
 
 try {
     Connect-CMSite
@@ -235,70 +426,95 @@ try {
 
 Push-Location "$($SiteCode):\"
 try {
-    $createdCis = New-Object System.Collections.Generic.List[object]
+    $supportedPlatforms = @(Get-UefiCaSupportedPlatform)
+    Write-Host '  Supported platforms resolved: Windows 10/11 clients only' -ForegroundColor Green
 
-    foreach ($ci in $CIManifest) {
-        if ($PSCmdlet.ShouldProcess($ci.Name, 'Create Configuration Item')) {
-            Write-Host "  Creating CI: $($ci.Name)" -ForegroundColor Yellow
+    # Create/upsert every CI ONCE: the 18 step CIs plus the single reboot-variant CI. CIs are
+    # shared across baselines, so they are composed (not duplicated) into the baselines below.
+    $allCis = @($CIManifest) + $RebootCI
+    foreach ($ci in $allCis) {
+        if ($PSCmdlet.ShouldProcess($ci.CIName, 'Create or update Configuration Item')) {
+            Write-Host "  Creating/updating CI: $($ci.CIName)" -ForegroundColor Yellow
 
-            $existing = Get-CMConfigurationItem -Name $ci.Name -Fast -ErrorAction SilentlyContinue
+            # Idempotent IN-PLACE upsert. If the CI already exists AND its setting STRUCTURE still
+            # matches (every desired setting name is present), update its description and each setting's
+            # script in place (Set-CMConfigurationItem + Set-CMComplianceSettingScript): a new revision
+            # with the SAME CI_ID, value rules, supported platforms, and per-CI compliance history, so
+            # the baselines (which track the latest revision) need no edit. If the structure CHANGED
+            # (e.g. STEP 06 going from one setting to two), ConfigMgr cannot restructure settings in
+            # place, so that one CI is detached from every baseline, removed, and recreated. Fetch the
+            # full CI (not -Fast) so the Set cmdlets and the structure check can read its definition.
+            $existing = Get-CMConfigurationItem -Name $ci.CIName -ErrorAction SilentlyContinue
+
+            $structureMatches = $false
             if ($existing) {
-                Write-Host '    Already exists - skipping create' -ForegroundColor DarkGray
-                $createdCis.Add($existing)
-                continue
-            }
-
-            $newCi = New-CMConfigurationItem -CreationType WindowsOS -Name $ci.Name `
-                -Description 'UEFI CA 2023 Secure Boot rollout compliance. See PLAN.md / README.md.'
-
-            if (-not $ScaffoldOnly) {
-                try {
-                    $discovery    = Get-Content -Path $ci.DiscoveryPath -Raw
-                    $remediation  = if ($ci.RemediationPath) { Get-Content -Path $ci.RemediationPath -Raw } else { $null }
-                    $scopeId      = "ScopeId_$([guid]::NewGuid().ToString().ToUpper())"
-                    $digest = New-ScriptSettingDigest -DisplayName $ci.Name `
-                        -Description $ci.Name -DiscoveryScript $discovery -RemediationScript $remediation `
-                        -ScopeId $scopeId -CILogicalName "$scopeId/SecureBoot_$($ci.Step)" `
-                        -SettingLogicalName "Setting_$($ci.Step)"
-
-                    # Assign the script setting + rule via the provider object.
-                    $newCi.SDMPackageXML = $digest
-                    $newCi.Put() | Out-Null
-                    Write-Host '    Script setting + rule injected' -ForegroundColor Green
-                } catch {
-                    Write-Warning "    Digest injection failed for $($ci.Name): $_"
-                    Write-Warning '    CI shell created - attach the script via Console-Authoring-Steps.md.'
+                $xml = [string]$existing.SDMPackageXML
+                $structureMatches = $true
+                foreach ($spec in $ci.SettingSpecs) {
+                    if ($xml -notmatch [regex]::Escape($spec.SettingName)) { $structureMatches = $false; break }
                 }
             }
 
-            $createdCis.Add($newCi)
+            if ($existing -and $structureMatches) {
+                Write-Host '    Exists - updating in place (new revision; CI_ID + history preserved)' -ForegroundColor Yellow
+                try {
+                    $null = Set-CMConfigurationItem -InputObject $existing -Description $ci.Description -ErrorAction Stop
+                } catch {
+                    Write-Warning "    Could not update CI description: $_"
+                }
+
+                if (-not $ScaffoldOnly) {
+                    # Re-fetch after the description revision so each setting update acts on the current object.
+                    $existing = Get-CMConfigurationItem -Name $ci.CIName -ErrorAction Stop
+                    foreach ($spec in $ci.SettingSpecs) {
+                        try {
+                            Set-UefiCaScriptSetting -ConfigurationItem $existing -Spec $spec
+                            Write-Host "    Setting updated in place: $($spec.SettingName)" -ForegroundColor Green
+                        } catch {
+                            Write-Warning "    Setting update failed ($($spec.SettingName)) for $($ci.CIName): $_"
+                        }
+                    }
+                }
+
+                $ci.CreatedCIId = $existing.CI_ID
+            } elseif ($existing) {
+                # Setting structure changed: ConfigMgr can't restructure in place. Detach from every
+                # baseline this CI may belong to, remove it, and recreate it with the new settings.
+                Write-Host '    Exists but setting structure changed - detach + recreate' -ForegroundColor Yellow
+                foreach ($bn in $AllBaselineNames) {
+                    try { Set-CMBaseline -Name $bn -RemoveOSConfigurationItem $existing.CI_ID -ErrorAction SilentlyContinue | Out-Null } catch { $null = $_ }
+                }
+                try {
+                    Remove-CMConfigurationItem -Id $existing.CI_ID -Force -ErrorAction Stop
+                    $ci.CreatedCIId = New-UefiCaCiWithSettings -Ci $ci -SupportedPlatform $supportedPlatforms -NoScript:$ScaffoldOnly
+                } catch {
+                    Write-Warning "    Could not remove existing CI to restructure - keeping current version: $_"
+                    $ci.CreatedCIId = $existing.CI_ID
+                }
+            } else {
+                $ci.CreatedCIId = New-UefiCaCiWithSettings -Ci $ci -SupportedPlatform $supportedPlatforms -NoScript:$ScaffoldOnly
+            }
         }
     }
 
-    # ----- Baseline -----
-    if ($PSCmdlet.ShouldProcess($BaselineName, 'Create Configuration Baseline')) {
-        $baseline = Get-CMBaseline -Name $BaselineName -ErrorAction SilentlyContinue
-        if (-not $baseline) {
-            $baseline = New-CMBaseline -Name $BaselineName `
-                -Description 'UEFI CA 2023 / CVE-2023-24932 Secure Boot rollout. Generated by New-UefiCa2023Baseline.ps1.'
-        }
-        $ciIds = @($createdCis | ForEach-Object { $_.CI_ID } | Where-Object { $_ })
-        if ($ciIds.Count -gt 0) {
-            Set-CMBaseline -Name $BaselineName -AddOSConfigurationItem $ciIds -ErrorAction SilentlyContinue
-        }
-        Write-Host "  Baseline ready: $BaselineName ($($ciIds.Count) CIs)" -ForegroundColor Green
-    }
+    # ----- Compose the three baselines from the shared CIs -----
+    # Main = 18 steps. Reboot = 18 steps + reboot CI. Ship Readiness = only the steps whose
+    # non-compliance means a person must act (01-06, 18), so an in-flight device still reads green.
+    $stepIdByStep = @{}
+    foreach ($ci in $CIManifest) { if ($ci.CreatedCIId) { $stepIdByStep[$ci.Step] = $ci.CreatedCIId } }
 
-    # ----- Export to .cab -----
-    if ($PSCmdlet.ShouldProcess($BaselineName, 'Export baseline to .cab')) {
-        $cab = Join-Path $ExportPath 'UEFI-CA-2023-Baseline.cab'
-        try {
-            Export-CMBaseline -Name $BaselineName -Path $cab -ErrorAction Stop
-            Write-Host "  Exported: $cab" -ForegroundColor Green
-        } catch {
-            Write-Warning "  Baseline export failed: $_"
-        }
-    }
+    $mainIds   = @($CIManifest | ForEach-Object { $_.CreatedCIId } | Where-Object { $_ })
+    $rebootIds = @(@($mainIds) + $RebootCI.CreatedCIId | Where-Object { $_ })
+    $shipIds   = @($ShipReadinessSteps | ForEach-Object { $stepIdByStep[$_] } | Where-Object { $_ })
+
+    Set-UefiCaBaseline -Name $MainBaselineName -CIIds $mainIds `
+        -Description 'UEFI CA 2023 / CVE-2023-24932 Secure Boot rollout baseline for Windows 10/11 clients. Each CI reports a single Current Value token explaining compliance, the required fix, or reboot-required state; no CI initiates a reboot. Deploy remediation ON with Allow remediation outside the maintenance window = ON (this baseline never reboots).'
+
+    Set-UefiCaBaseline -Name $RebootBaselineName -CIIds $rebootIds `
+        -Description 'UEFI CA 2023 reboot variant (Windows 10/11 clients). Same checks as the main baseline plus one coordinated-reboot CI that finalizes a staged Secure Boot stage by requesting a ConfigMgr-coordinated restart. Deploy remediation ON with Allow remediation outside the maintenance window = OFF so restarts land only inside the window.'
+
+    Set-UefiCaBaseline -Name $ShipBaselineName -CIIds $shipIds `
+        -Description 'UEFI CA 2023 ship-readiness (red/green) gate for the help desk. Compliant = GREEN = safe to release (orchestration finishes the rollout in the field). Non-Compliant = RED = a person must act. Reuses only the steps where non-compliant means action is required (01-06, 18). Report-only.'
 } finally {
     Pop-Location
 }
@@ -308,8 +524,8 @@ Write-Host 'Done.' -ForegroundColor Cyan
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUZ3W7pLBD+O2JBTzKkl4B86zv
-# Ml6gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUfHRuRRu5rIwkv7Z+vwo6n2Vk
+# o5CgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -449,28 +665,28 @@ Write-Host 'Done.' -ForegroundColor Cyan
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU+R7HrFhIpDx+hhba
-# epKW0iNmE80wDQYJKoZIhvcNAQEBBQAEggEAgZvfNGxwA5WHuqWQ69ByDz9tDv0n
-# 6EfegEPNjHPfcrdpJqz60B/Ne87xHejoulSTR6231X9l+zwVxu7tyzqO/inKSgY6
-# b+MQsw5+mAbfvTRD/mZfmnxHyC+yT9jT/LdGEK/zlMiEg8k+S4E14rv6T7XYU4o1
-# TRsucZihduWmun1gJW2Ycgd4gwzTdHFixhnLsaY4cZkW2SbeokPLddAREaRMQb/v
-# 0zTQDbOawtZ8Wbk8iPBRWMwplk+MeI4Q41wXMebSDr7+IozKX282Xmok5fzgb6Xh
-# HZSFj/X9nO1HuH89v1Gr8V+3BXVqIdJ8yTkHS+lBKs//u7JKkwHIJnbfraGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUCk9q4suTbffdjATd
+# RGxf6JYtleswDQYJKoZIhvcNAQEBBQAEggEA2uc0CDe6b/Yha6qXkl7skp7oFy78
+# VqSEoEYDVCDbgEYUot2ple/w7fvsmOMnKHnqpFnUDR/Z4bR+9vBg2T7yu95RzRjI
+# HI18AecqJwQMnsucbzDu+krgLQ8q7GP8Y61r3MMPlbhKFwhCNSCY90G2K53ktWkU
+# k5cXGoSLsHdtEfCuSdGz5cNuNzMwW+Ysosmt1XdUdslbVBSKM88To0wEhGaN7qhY
+# +gGpGmanc6dKEBf95dIz+3qJEU2xtUOGI84en5US28lsrEjuJ05I1ig0c3nFzBnI
+# XrzinKsv6Syg+buoJHFvAkTU7lSXdr0u790/qRHidNkLb4NVyekUdJ+X7KGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjU1MjVaMC8GCSqGSIb3DQEJBDEi
-# BCCQxksvaS6/+CasZtxt+hEPzoO2BZpqnKqGgheIvPVvQDANBgkqhkiG9w0BAQEF
-# AASCAgAIt0ORvfq5M/buPGrBnHr4IpqR963oBhMFROpNeGe4/9kW9d+qPKhXu2kp
-# e+8JqUnOLKf8ur0bCANtVxpap22WJpI0FbYQhbW6HpGEd7zbd4U2NGFHNvGvIBJo
-# S25bqph3IHfY9578PgGFlXGK9xzJy24MdNGMtW/+8GnYzVFeMNYmEjkkgJgTJjjd
-# LmFR7qi8zDsVN6TT4B6BhLUGM9pQRGcLtdWZdUfdc6NocxSzcedAg5G2yIDZCFCU
-# 6fnZSfzBfFXadxM2FlKd0/lfwQ+tSvtp/49i6AwCRfIJKMs2K2XbhEjlSRJw/whI
-# 9JJjfRlF64fyRB+p7EKBvZn8prN5E5BPWT1e73vFIq6cfTxcYMeMPry84oDRdTNe
-# cw+OemsQdzdSGexve+qrb7cJScaUICel3QNPBU1BPYwNDxt3mOXCRnNJxUl6yrCr
-# xTy1zyPD1LzJjL3qrXvCrML34vPXt4FAQ7S6QmpHAPOAGot36P1Pa3pfW3cDhARz
-# RZHpP54lixkiLOSkMnXjS1/vjVLj9Yn81TJd/DLatL3ZWeCrpdHeOMfzRHDEJ/SX
-# Q1sqSxrPq55RDOzL8TYNixoEzhF+zTacQI0/0djR6DuvwY8b66hmZff5eaKexi+I
-# 6XRFJdP+PTswIePy3wdJ31MqDOyIp8jku/wILu78m38MIXMJVw==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
+# BCBtx1n9VrZmgyLNYIMX8Vbfmcv0fsZwudQEl+eZAFXfqzANBgkqhkiG9w0BAQEF
+# AASCAgAPIyhayQvYoDyGmWZK7P4yCFTDQ4NLXqL+576JeNLnWe7bm4+xV89Rl3eE
+# iL8VdwkvX1JpdyaLQbETIBlslhXVCvjbJrK0OrcONEvMplDRaTXNyfHstzWaseNE
+# UVvDOlEu/tWj9ySeDByEZy5vsoc4xriVocqMf48lcwxtbEQRLYdb3bDLHQaQQCSj
+# G5b86bhS55GvR9ug9iAQiOBiXud86pvPVPtb/4OdGbPdC2ibV3CU5MStNeMVdGey
+# FyG1bj/iVL5/pHXx7VWNJIs57bo2h30vexI/6GndfZZKgCUl9wsgqOgTcLiGTNFz
+# AK/h/bSwUtWCj4lJdTj4DY57xNuq3QQztHSfhwRhWooyKLozyFhAQ/zU7jnV1qr0
+# /Wph1iAIeqYiCauvBYJhZbIAUrlCK/1n0mU/Irc8azGfgpWbyILfcSkIzalYImQg
+# gNe4N5AHPSJWqZfbenT5SGMLGQzGPVqJuC96GtOxdubT1vSmccyJuz3/h6NhNc6I
+# zd88PT9f1LP/7ZUraAlqTkGdDrX1MZ734mk4dTDNhoxz9fxFiaoIm83B/BURGKft
+# P+4B0f6Y/J7frvHW43ggkiaT3TE2UtLMN+l3tjDZ8kqssPn/3R8pSLlxnNBDWBGj
+# /p3L9KL6iyar3OkZ0oDqN5Vm/amcoirsUNg5RTOKHSKA8m6Hxw==
 # SIG # End signature block

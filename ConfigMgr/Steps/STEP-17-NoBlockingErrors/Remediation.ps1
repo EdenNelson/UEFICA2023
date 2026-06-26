@@ -1,77 +1,148 @@
 <#
 .SYNOPSIS
-    STEP 6: Update readiness (UEFI CA 2023 baseline, discovery).
+    STEP 17: Blocking errors - remediation (clear HighConfidenceOptOut, no reboot).
 
 .DESCRIPTION
-    Catches environment conditions that can stop the Secure-Boot-Update servicing task
-    from making progress BEFORE it starts:
-      - A pre-existing OS pending-reboot (CBS / Windows Update / PendingFileRenameOperations).
-      - Low free space on the EFI System Partition (the boot manager update writes here).
+    Of the blockers STEP 17 reports, only one is remediable on the client:
+    SecureBoot\HighConfidenceOptOut = 1 opts the device OUT of Microsoft's managed
+    high-confidence cert update path. This remediation clears it (sets 0) so enrollment
+    can proceed. The other blockers are not client-remediable and are left to report:
+      - MissingKEK (1803)  -> OEM must supply a PK-signed KEK
+      - KnownIssue (1802)  -> OEM firmware fix
+      - FirmwareError / Backoff -> transient / firmware
 
-    This is distinct from STEP 18, which reports the Secure Boot servicing asking for a
-    reboot to FINISH an applied change (events 1800/1801).
+    Clearing the opt-out enables the cert auto-path (mitigations 1+2, reversible-class), so
+    it is gated by the entry-safety chain {1-7,14} - the SAME fail-closed gate as the STEP 8
+    enrollment driver. It does NOT enable the irreversible revocation (that is STEP 15's
+    explicit 0x280 driver). 32-bit safe (no Get-SecureBootUEFI). NEVER reboots. Idempotent.
 
-    Emits ONE line; rule = value Equals 'Compliant'.
-      Compliant            -> ready (no blocking pending reboot, ESP has headroom)
-      RebootRequired: ...  -> an OS reboot is pending and may stall servicing
-      Blocked: ESP ...     -> EFI System Partition is low on free space
-    Report-only (never reboots).
+    Emits ONE line; exit 0 = handled (cleared / already clear / gate-blocked).
 
     Author: Eden Nelson (https://github.com/EdenNelson)
-
-.NOTES
-    CONFIGURABLE: $MinEspFreeMB free-space threshold for the EFI System Partition.
 #>
 
-$MinEspFreeMB = 50
+$sbRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot'
 
-function Test-PendingReboot {
-    $cbs = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-    $wu  = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-    $pfro = $false
+function Get-RegValue {
+    param([string]$Path, [string]$Name)
+    try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
+}
+
+function Test-ProductInstalled {
+    param([string]$NamePattern)
+    foreach ($p in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+        try {
+            if (Get-ItemProperty -Path $p -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $NamePattern }) { return $true }
+        } catch { $null = $_ }
+    }
+    return $false
+}
+
+# ---- Entry-safety gate {1-7,14} (fail-closed). Returns '' when ready, else the reason. ----
+# Kept identical to STEP-08's gate (canonical source: Common\SecureBootDetection.reference.psm1).
+function Get-GateBlock {
+    $sb = Get-RegValue -Path "$sbRoot\State" -Name 'UEFISecureBootEnabled'
+    if ($null -eq $sb -or [int]$sb -ne 1) { return 'STEP3: Secure Boot not enabled' }
+    try {
+        if (-not ('UefiCa2023.FwGate17' -as [type])) {
+            Add-Type -Namespace 'UefiCa2023' -Name 'FwGate17' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetFirmwareType(ref uint FirmwareType);
+public static uint Type() { uint t = 0; GetFirmwareType(ref t); return t; }
+'@ -ErrorAction Stop
+        }
+        if ([UefiCa2023.FwGate17]::Type() -ne 2) { return 'STEP2: not UEFI-booted' }
+    } catch { return 'STEP2: firmware type unverifiable' }
+    $floor = @{ '19045' = 6093; '22621' = 5624; '22631' = 5624; '26100' = 4652; '26200' = 0 }
+    $cv    = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [string](Get-RegValue -Path $cv -Name 'CurrentBuildNumber')
+    $ubr   = [int](Get-RegValue -Path $cv -Name 'UBR')
+    if (-not $floor.ContainsKey($build)) { return "STEP1: unsupported/unknown build $build" }
+    if ($ubr -lt $floor[$build]) { return "STEP1: $build.$ubr below patch floor $build.$($floor[$build])" }
+    $arch = "$env:PROCESSOR_ARCHITECTURE"
+    if ($arch -match 'ARM') {
+        if ([int](Get-RegValue -Path $sbRoot -Name 'SkipDeviceCheck') -ne 1) { return 'STEP4: Arm64 firmware issue (no SkipDeviceCheck)' }
+    } elseif (-not [Environment]::Is64BitOperatingSystem) {
+        return 'STEP4: 32-bit OS unsupported'
+    } else {
+        try {
+            if ("$((Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).Manufacturer)" -match 'VMware') { return 'STEP4: VMware VM blocked' }
+        } catch { return 'STEP4: manufacturer unverifiable' }
+    }
+    $fde = @(
+        @{ Name = 'Symantec Endpoint Encryption';        Svc = 'EEDService'; Patterns = @('*Symantec Endpoint Encryption*') }
+        @{ Name = 'McAfee/Trellix Drive Encryption';     Svc = $null;        Patterns = @('*McAfee Drive Encryption*', '*Trellix*Drive Encryption*') }
+        @{ Name = 'Sophos SafeGuard';                     Svc = $null;        Patterns = @('*SafeGuard Enterprise*', '*Sophos SafeGuard*') }
+        @{ Name = 'Dell Encryption / Data Protection';    Svc = $null;        Patterns = @('*Dell Encryption*', '*Dell Data Protection*') }
+        @{ Name = 'Check Point Full Disk Encryption';     Svc = $null;        Patterns = @('*Check Point*Full Disk Encryption*', '*Check Point Endpoint Security*') }
+        @{ Name = 'WinMagic SecureDoc';                   Svc = $null;        Patterns = @('*SecureDoc*') }
+        @{ Name = 'ESET Full Disk Encryption';            Svc = $null;        Patterns = @('*ESET Full Disk Encryption*') }
+        @{ Name = 'VeraCrypt/TrueCrypt system encryption';Svc = $null;        Patterns = @('*VeraCrypt*', '*TrueCrypt*') }
+    )
+    foreach ($prod in $fde) {
+        $present = $false
+        if ($prod.Svc) { try { if (Get-Service -Name $prod.Svc -ErrorAction Stop) { $present = $true } } catch { $null = $_ } }
+        if (-not $present) { foreach ($pat in $prod.Patterns) { if (Test-ProductInstalled -NamePattern $pat) { $present = $true; break } } }
+        if ($present) { return "STEP5: $($prod.Name) present" }
+    }
+    $pend = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+            (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
     try {
         $sm = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction Stop
-        if ($sm.PendingFileRenameOperations) { $pfro = $true }
+        if ($sm.PendingFileRenameOperations) { $pend = $true }
     } catch { $null = $_ }
-    return ($cbs -or $wu -or $pfro)
-}
-
-function Get-EspFreeMB {
-    # EFI System Partition GPT type GUID. Returns $null when it can't be determined
-    # (so we don't false-flag); returns free MB otherwise.
+    if ($pend) { return 'STEP6: OS reboot pending' }
     try {
-        $esp = Get-Partition -ErrorAction Stop |
-            Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } |
-            Select-Object -First 1
-        if (-not $esp) { return $null }
-        $vol = $esp | Get-Volume -ErrorAction Stop
-        if ($null -eq $vol -or $null -eq $vol.SizeRemaining) { return $null }
-        return [math]::Round($vol.SizeRemaining / 1MB, 0)
-    } catch {
-        return $null
-    }
+        $esp = Get-Partition -ErrorAction Stop | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
+        if ($esp) {
+            $vol = $esp | Get-Volume -ErrorAction Stop
+            if ($null -ne $vol -and $null -ne $vol.SizeRemaining -and [math]::Round($vol.SizeRemaining / 1MB, 0) -lt 50) { return 'STEP6: ESP low on free space (< 50 MB)' }
+        }
+    } catch { $null = $_ }
+    try {
+        $csv = schtasks.exe /Query /TN '\Microsoft\Windows\PI\Secure-Boot-Update' /FO CSV 2>&1
+        if ($LASTEXITCODE -ne 0) { return 'STEP7: servicing task missing' }
+        $st = "$(($csv | ConvertFrom-Csv).Status)"
+        if ($st -ne 'Ready' -and $st -ne 'Running') { return "STEP7: servicing task not enabled ($st)" }
+    } catch { return 'STEP7: servicing task query failed' }
+    try {
+        $blv = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+        if ($null -ne $blv -and "$($blv.ProtectionStatus)" -ne 'Off' -and "$($blv.VolumeStatus)" -ne 'FullyDecrypted') {
+            if (@($blv.KeyProtector | Where-Object { "$($_.KeyProtectorType)" -eq 'RecoveryPassword' }).Count -eq 0) { return 'STEP14: BitLocker on without a RecoveryPassword protector' }
+        }
+    } catch { $null = $_ }
+    return ''
 }
 
-$issues = New-Object System.Collections.Generic.List[string]
-
-if (Test-PendingReboot) {
-    $issues.Add('RebootRequired: OS reboot pending (CBS/WindowsUpdate/PendingFileRenameOperations) may stall servicing')
+# Nothing to do unless the opt-out is actually set.
+if ([int](Get-RegValue -Path $sbRoot -Name 'HighConfidenceOptOut') -ne 1) {
+    Write-Output 'No action: HighConfidenceOptOut not set'
+    exit 0
 }
 
-$espFree = Get-EspFreeMB
-if ($null -ne $espFree -and $espFree -lt $MinEspFreeMB) {
-    $issues.Add("Blocked: ESP low free space ($espFree MB < $MinEspFreeMB MB)")
+$block = Get-GateBlock
+if ($block) {
+    Write-Output "Skipped: prerequisite not met - $block"
+    exit 0
 }
 
-$result = if ($issues.Count -eq 0) { 'Compliant' } else { ($issues -join '; ') }
+try {
+    $null = New-ItemProperty -Path $sbRoot -Name 'HighConfidenceOptOut' -PropertyType DWord -Value 0 -Force -ErrorAction Stop
+} catch {
+    Write-Output "Failed: could not clear HighConfidenceOptOut - $($_.Exception.Message)"
+    exit 1
+}
 
-Write-Output (($result -replace '\s+', ' ').Trim())
+Write-Output 'Applied: cleared HighConfidenceOptOut (managed cert auto-path re-enabled)'
+exit 0
 
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU7nYODQ/p6PmYqo7UkaPDLvZY
-# OFOgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUJkz9Y7FBn2qcfhIya/Zs3d3x
+# 5kigghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -211,28 +282,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU0VtaZ6VwT511CmnJ
-# 23MSba9l3KEwDQYJKoZIhvcNAQEBBQAEggEAA88uh6TLBQQyidkqe6bQwKRWfoqO
-# dD62aLN3xKWO5tbHXqFQOXf90/HwvmXQEf/wpr1NKoy1Lla8zPYsPTGHoqh5TwSt
-# vuAJo9NczAvJJWH4EconO85NwfeJ7aGQsqPKZFrsWLXFnwntzIAIDsgyxOXJIfa3
-# Xxjce23qIHFriGHUtg7otzLIpDkdW5KEbrWcUovPLpGWHJ4yM+ndcPAnQt1KrRaA
-# V8wHtq3DpNqDlwxno4wh5y2dI+3iE4fGtfVpTkZ4vKuAxyski+YDUFmYK2e+K4VQ
-# D09c6cQVTXDnAHhRsPbm0ZgcOmQPUIvA0aGu2Tyj11F3jMcI06KRLy0kk6GCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUczdyQq/sSXJs86pC
+# ePvuYJr5vz8wDQYJKoZIhvcNAQEBBQAEggEAufe1OAl8jAPxIrCitMXfuXpMYGNy
+# vEA1mQ2gk+xLjGJjKyHBAd+qosyuwRHASvLV8LBBVdrSljCN99x/Ud7h4rt0LPMo
+# INuikKvDwC1r8gfM1nPMc+Wkh1u7EAyfm2SZAUkDqH6msYIluDXyetCBSLC149a1
+# M6u/U7DKLngjL3usQbK8RqK14Ua0EGnp2ZHDJIXKITZzN+p69ODHbz3LikN/Ktav
+# pRoM4H20c3Xm49Yewo8JsFOdpJz/Ktsa5L+TpvLSw1Hz6T5yG4JIMav8dv1emqmp
+# W7vJteXVBhLx9NFjJKY4UKh7oSXHEtK184oKenFILmlxHNXa/lMsUEIsl6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjU1MjZaMC8GCSqGSIb3DQEJBDEi
-# BCBPROPUDBQxis3sZUscu68dsV8uJuEP2tXluPDzkX85EzANBgkqhkiG9w0BAQEF
-# AASCAgDBNAA28wMA4h86sZdRhah0RBGbX9B5xJZwKB4/XYwyeIkxZdAYx2PskxsY
-# /0ta9ghqbGjFF7lNWgL9UzZ4xYWuB/LdSQNawo50v/0q+aEXbhe7QIVMhm3lRAcB
-# XYd2cu1rO5pvuESuhdpVGRtVk/uEwsfXOjfOpIvDqqUdbA70f7jBl/UjwN2+67uC
-# qrW0P+lsD74iLafU9xSinqzrvuHjZo5NzUMChpVBCDrpkVIpQF87iGe9Vi51raZS
-# CeYGUYOOXRvRYYmOaMv455L5JYifZeSPVzuybRoYjwWJ0XrustYLS4LF5uGLXL+A
-# +xeELsM3KQYDg2kzU6xrtt5VNdyX3aMcSPnboVkJLlRlm3/lJsGwEZSjCkaCDgp2
-# EOfPmSPsaT/kNT1rHkPLhHZp2F1VxgSoY/mcPyp5DlzjoLP9WIGh9PqBnztpymPU
-# TDvVa18TJq1JmYajXc8BwsiZqLBn43K5H2BcVh9nxOuSZ2YtmpDFLo074X7uSfK/
-# SuOEdly6WejgJ0p2LPjdYSMQmIZL+4bXBtE/6E8uQuHBKx9XD6DhpZSEsC+Ex6qp
-# itbB//fl7BiG10HJHnV4VLD3LeTYmOHZVtp6KJLXIiE8FQiPIoabLQE9fm4jh+ZB
-# 5A1AVS+B5sjuz9PNvh2kmX1YYHJsVjhIti/uF/Yt0FTX42MBZA==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDFaMC8GCSqGSIb3DQEJBDEi
+# BCCngDUOKy+bp/q8DJugvDO73GwRg1Xloj+CsNzWi3YL7jANBgkqhkiG9w0BAQEF
+# AASCAgCTRyf9y1Z++3klVSWm1qLDKYwF/YPVC054I55hYt5Pz6tx7XJIBa/H2bjv
+# 8wsO2mt1j7IAD6YUYk6lzUb0ZT4Wb7tuXajDmML6svCyfWtpqQJIBqsD+/pqalXP
+# MydupNvC1Yz1vrrbH6nfiMQQZWGfEYI6XFeAk/1KDnmQ3KiTmEY7fgb5Zb8dgNcZ
+# G1P5DXMxJ+ewYqZj0tlHdjUD7lHs6RURbp5OUWjGCruxXezUiFBV0aF69kBPPum2
+# CTnxcdp/FUrRPQX4H5vN5ARaBgBHpjW5QClZvUEQcEOBP3fWW7KU/TdQSC52M/nU
+# Wh1k6OSjvLcP385ZZDH74c02NJXHRvhdapL6eucijFIyRy/2NAwNaUghQGgKUWga
+# hMoBxoi3obvLYvQguLgfWZYW5LhUP2as//FuMh65DsS+5HLSfSamBMJhWIKmQyqN
+# mw8WQ4LlI2iPOWxqs01TqJ2HqtV6WhJpzPh4O38FWUIaD5qLVKV2OHzuIe/5ZwfI
+# 0kGXqN3sScFtNlPpHLB495mmKgVWa4y0kyt9pV5ST5A1M42vvGIs3HyPpx8rbk0c
+# 7BwHEazcK5tNkyuX3jO3l691ceE2OncFeWyGts5TMXbwfXUK5OoSouQ1+G9xQzlC
+# izXGIMxBmDxgs3LfknCta4ulQ30iQbjIGmHp4bsmcLE130eK1g==
 # SIG # End signature block

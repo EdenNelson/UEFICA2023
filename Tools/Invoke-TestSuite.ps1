@@ -56,7 +56,7 @@ $hostBits = if ($Use32Bit) { '32-bit' } else { '64-bit' }
 
 # --- Locate Discovery scripts ----------------------------------------------
 $stepsRoot = Join-Path (Split-Path $PSScriptRoot -Parent) 'ConfigMgr\Steps'
-$scripts   = Get-ChildItem -Path $stepsRoot -Recurse -Filter 'Discovery.ps1' |
+$scripts   = Get-ChildItem -Path $stepsRoot -Recurse -Filter 'Discovery*.ps1' |
     Sort-Object FullName |
     Where-Object {
         $step = Split-Path $_.Directory -Leaf
@@ -81,8 +81,12 @@ Write-Host ('  ' + ('-' * 76))
 $pass = 0; $fail = 0
 
 foreach ($script in $scripts) {
-    $step   = Split-Path $script.Directory -Leaf
-    $output = & $shell -NoProfile -NonInteractive -File $script.FullName 2>$null
+    $step    = Split-Path $script.Directory -Leaf
+    # A step may have more than one Discovery script (e.g. STEP 06's two readiness settings).
+    # Tag the variant so each line is distinct.
+    $variant = if ($script.Name -ne 'Discovery.ps1') { ' [' + ($script.BaseName -replace '^Discovery\.', '') + ']' } else { '' }
+    $label   = "$step$variant"
+    $output  = & $shell -NoProfile -NonInteractive -File $script.FullName 2>$null
     $lines  = @($output | Where-Object { $_ -ne '' }).Count
     $token  = ($output | Where-Object { $_ -ne '' } | Select-Object -First 1) -replace '\s+', ' '
     if (-not $token) { $token = '<no output>' }
@@ -95,7 +99,7 @@ foreach ($script in $scripts) {
         if ($token -eq 'Compliant') { 'Green' } else { 'Yellow' }
     } else { 'Red' }
 
-    Write-Host ('  {0,-12}  {1,-35}  {2}' -f $status, $step, $token) -ForegroundColor $color
+    Write-Host ('  {0,-12}  {1,-35}  {2}' -f $status, $label, $token) -ForegroundColor $color
 }
 
 # --- Summary ---------------------------------------------------------------
@@ -121,12 +125,11 @@ if (Get-Module -ListAvailable -Name PSScriptAnalyzer -ErrorAction SilentlyContin
 
 Write-Host ''
 if ($fail) { exit 1 }
-
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUJlKZSkI/S9k0kkf+CNf8fxja
-# s7SgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU0hLqoE/eOBST6SPtDAUitFzZ
+# KmKgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -266,28 +269,28 @@ if ($fail) { exit 1 }
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUbnaF+ujKudWBlrjC
-# mL3WLNyrO/swDQYJKoZIhvcNAQEBBQAEggEAB3oJ9Jlq/MoWgDfOReud43+NHFbo
-# 7H3rU+fI1zq2sg6YG5fd3JlfZkKCffKXsmCD6A1kP+Tggm0NDVsweZNeed6lMaqk
-# t6H77HqlEFkj1RxPhPdsm9UFu4842In5OVQ5KLuQ95xIRJOC64cwU5pshQ+4zlng
-# GXruWeES94ihR/q8NBWJGmwoHSCrKY52zHdYYj3xHwCKd4ke4AAUFo83ffvrkqgt
-# K9SjuT0uTggoGzvfIGNaS0a/GAoOj5WFi0u0unlHpmrWk5f2aa4vMTPVlg9M/tzi
-# nsVvvGVx1BbbseBpqehFC6Rrn25suDDMNLhaT1V+/pEeYxE+M8fIG1xXLaGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUfmA2RpoZ9e7MWTHu
+# T/bD9Y17eE8wDQYJKoZIhvcNAQEBBQAEggEAH5mEIttM52wXSx6+hBINX+y6u5uB
+# na6DJAkTyfGR5qtP/KCND/y2Gh39lKjZGA/XpQ30g5zOF3ju0qCmL84TBUJSVGo9
+# /Sz62JO5N0SBinJmez1Dj9am9maqWTHMHjZcTMdDZRAV3N0cNW00oKNrA0Ow1qLV
+# mSSeHY+k9sEyruN4jX3Sc4zChwe0xNM1bBqo6GNjXm1ur6JIzodNbQjYbNAy/guU
+# 3D+dkvZ1ZC/azfa2s+5mUbHD7NUxVp6ZUsvVD+1kLKYTizZAVOtvZPOh5cbWOYZb
+# 4ZwHIJIzoVi3YPoic7zREzxLhMPO+7cvYyKq4QorfOwAwk7VHXdVLPFH96GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQ2MjJaMC8GCSqGSIb3DQEJBDEi
-# BCBimKhgX+F54lhhtSMpWZSzGxh3nCEX7+yZxuyg02XORjANBgkqhkiG9w0BAQEF
-# AASCAgCiy+zzlEYUra9oFODmzyfAXYaFf7i7XT/gsEnN/zDYAshRXUKIyEPPiyod
-# Cwru6+tA6+hWRgvNbOUsMLG/v8D1SbKih0TLDtqz6vc2ZSV29H0K+GCMm6hw9GIQ
-# +hHi981V2h3o8Wp6NSjqCStYqvnmlO8xyZJde0rgq3NlNNA3rcpahizKVMcqvsbJ
-# zH4GRmXYG7/IwX2duFQSUvrYFdvIjMAyMaUzO8r/qGfBCHZ7GffyWSY21XCeQrx+
-# 1Pa3msEd7Pv/idDKdlBs02R4+cfZpRe4ZdhSdRigiNU5Q0J2x+brg8KewW7wXxZL
-# AoEZgrNtCICm9WWCi2/hBmCSurJh2WcGxKUvRgz9sHPGc8LYbBcC8m3ka6XGsolB
-# lFBlq0ABNIG+/q4dRqcSzVicoNDsegeZU/7wNyC93gSG0ZKolK7iEB/eFXshaUvn
-# ttGuE0sQMhId+7Z56ZTn/yBFYTKJ0KHIEMImtsFWBIndZSjLSS5zDwUIroD5h3AX
-# 5yWZCzY9YC/1JoscLKyc+IqLE3/LyqyQLF+Zu+8fS7LTk1K33b672Jsj2bnloLXA
-# xOXMn3FHpUzecXKpGLdSIzHdXx/RplpSrFRb7ybyiLyOLp0nAY4xIxv5dFRGc2l8
-# Upe5O3QJokakhg1MWko/XX3wZH8ffzVjLCYDxDRSVFYVKj92fg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDJaMC8GCSqGSIb3DQEJBDEi
+# BCCaW4wz2wnWybbtiSLbY+DZ4Yi8YWj4tiZBo3c7AKuVAjANBgkqhkiG9w0BAQEF
+# AASCAgBnQ/xKDrFIxlLBOStW2FGTCR/fb6ymHUM/LpbaNhonpkfqh09KbWk+EWVO
+# kuscR7ajoRYnWpAea2cjSeabDpgvHYG/WH6aBNI8KQtjvZQC58b8/e5s8T8UCSQT
+# cocJ2nK3d+RVxyXSZGnWrAzGso0EZxH70qjv/0Ku7cBJ+DGzu+Y0G5O+7nJUXvU/
+# V8g/syS78fhJsSzID45caYE/Bx4F7tVBg8eugdpA95nw2scnrgecqc4Q47OVopld
+# NhGBHcFfqmeR4xF22j+NiKQwlEOwQN6oWxLiYu5+EMG3dOlimynvESBo8FjTCzpC
+# FNR18CRKXgeVRzTESajaCf1gndufFicT8iHeHIYDw1tHhggfnSEJ94A0pzDL5AQl
+# QionXmc0+jqJaGp+lGDuX5djgzX3UkHRuzoc7wBEzee+s1dVzw+s5fxrUKcyo23Y
+# VY83tkyHGuyQ2TvTRWrWbPmkgZr8N7Vs8zZKI804xS2NwyeYt1xT+WLpKleZD8nL
+# qphTtZIhwfumIFb7UVCVJ74qk76VpLguvTscyDslBnd5V7dcqjhqXDRrVtOpBOU8
+# YslA/t8rFrF+FMQMW3fNyDSHUzyQYkHssetxN8YOT5+VtT5d6Nq3F8qD887CThgX
+# odIIgFTz0xS22toCi6tJfJ8AOw7ye27ZBPMJWkBxd4GSj3l8vA==
 # SIG # End signature block

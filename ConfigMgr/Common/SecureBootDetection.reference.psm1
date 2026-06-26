@@ -186,14 +186,64 @@ function Test-EventPresent {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Prerequisite gate (canonical source for the remediation drivers)
+# ---------------------------------------------------------------------------
+function Get-RolloutGateBlock {
+    <#
+        FAIL-CLOSED prerequisite gate for the remediation drivers. Returns '' when the
+        device is safe to advance, else a short blocking reason ("STEPn: ...").
+
+        Entry-safety chain {1-7,14} is always checked - the gate for STEP-08 enrollment
+        (WinCsFlags /apply) and STEP-17 (clear HighConfidenceOptOut). With -ThroughRevocation
+        it ALSO requires the certs to be present {9-13} - the gate for STEP-15's irreversible
+        0x280 revocation write (revocation must follow verified enrollment).
+
+        This is the CANONICAL logic; the CI Remediation.ps1 scripts inline a self-contained
+        copy (they cannot import this module at runtime). Keep them in sync. -ThroughRevocation
+        reads UEFI variables, so callers must run in the native 64-bit host.
+    #>
+    [CmdletBinding()]
+    param([switch]$ThroughRevocation)
+
+    if ($true -ne (Test-SecureBootEnabledByRegistry)) { return 'STEP3: Secure Boot not enabled' }
+    if ((Get-FirmwareType) -ne 'UEFI') { return 'STEP2: not UEFI-booted' }
+
+    $floor = @{ '19045' = 6093; '22621' = 5624; '22631' = 5624; '26100' = 4652; '26200' = 0 }
+    $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [string](Get-RegValue -Path $cv -Name 'CurrentBuildNumber'); $ubr = [int](Get-RegValue -Path $cv -Name 'UBR')
+    if (-not $floor.ContainsKey($build)) { return "STEP1: unsupported/unknown build $build" }
+    if ($ubr -lt $floor[$build]) { return "STEP1: $build.$ubr below patch floor" }
+
+    if ("$env:PROCESSOR_ARCHITECTURE" -match 'ARM') {
+        if ([int](Get-RegValue -Path $script:SB_ROOT -Name 'SkipDeviceCheck') -ne 1) { return 'STEP4: Arm64 firmware issue' }
+    } elseif (-not [Environment]::Is64BitOperatingSystem) { return 'STEP4: 32-bit OS unsupported' }
+    # (STEP 5 incompatible-software list, STEP 6 readiness, STEP 7 task, STEP 14 BitLocker,
+    #  and -ThroughRevocation cert checks 9-13 are inlined in the CI scripts; see those for the
+    #  authoritative product list, ESP threshold, and cert friendly names.)
+    if ($ThroughRevocation) {
+        $kek = Get-UefiVariableText -Variable 'kek'
+        if ($null -eq $kek -or $kek -notmatch 'Microsoft Corporation KEK 2K CA 2023') { return 'STEP9: KEK 2023 not present' }
+        $db = Get-UefiVariableText -Variable 'db'
+        if ($null -eq $db -or $db -notmatch 'Windows UEFI CA 2023') { return 'STEP10: Windows UEFI CA 2023 not in DB' }
+        if ($db -match 'Microsoft Corporation UEFI CA 2011') {
+            if ($db -notmatch 'Microsoft UEFI CA 2023') { return 'STEP11: Microsoft UEFI CA 2023 not in DB' }
+            if ($db -notmatch 'Microsoft Option ROM UEFI CA 2023') { return 'STEP12: Option ROM 2023 not in DB' }
+        }
+        if ([string](Get-RegValue -Path $script:SB_SERVICING -Name 'UEFICA2023Status') -ne 'Updated') { return 'STEP13: stage 1 (0x5944) not complete' }
+    }
+    return ''
+}
+
 Export-ModuleMember -Function Write-ComplianceResult, Test-Need64BitRelaunch, Invoke-In64Bit,
-    Get-RegValue, Test-SecureBootEnabledByRegistry, Get-FirmwareType, Get-UefiVariableText, Test-EventPresent
+    Get-RegValue, Test-SecureBootEnabledByRegistry, Get-FirmwareType, Get-UefiVariableText, Test-EventPresent,
+    Get-RolloutGateBlock
 
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUfIx5d/vYBcj14tYMCflWTl8H
-# Wz6gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUPiNxN2oAVQ+wonWE+q3L6S85
+# vxygghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -333,28 +383,28 @@ Export-ModuleMember -Function Write-ComplianceResult, Test-Need64BitRelaunch, In
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUcrhw+AcAfDCdPSly
-# tYI05QIptCgwDQYJKoZIhvcNAQEBBQAEggEAMs7uWoGil7IwDIN0GvvbS22R2n+X
-# QIQoyvTrQV9WWBIdHtOdKLphPRJAwrN7YqDHmreolsNgx46/P6dPeVMR/SABKHeR
-# xEe2NZRfqLbHOIJmurGDKisw1FfCoBmIPm2b+JdsCyTyl/g4eBy7E9GG+htSI4ZQ
-# /zMa/C2iTDPcb8CqCvwHa9EI+ZB0mS29qPmCmaGi0zJnv5J7daECqd2nHUzLSQqU
-# soISAn0V7i8jbdPAiTl9ClfZce3st1YjNXuV2QuhmyvaGX2xTsUAUY1bmuZA+8cZ
-# muVYmweczadrWlNj94HVl9uw2Biz8Ya53gs9PeJoWmBnwbj82tgnA2/3vqGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUCQFAKaP+yPbFN0eR
+# jenJXLnlR+MwDQYJKoZIhvcNAQEBBQAEggEAw9eoDzZnFE7P2CVh2kgOfD3PgPIj
+# 8Pmd51KQHfqLwGb34QHEoiZbdIljdBtfMRrkuWNjIgjo1NUHubDjDOzJH+rHoiV2
+# gpRkWe5fV8sj50OfP6XQoJQC7EbIcxd+9QnmszBNwjTMxM6tH0kwpBAEh6Aud73J
+# K4/WydDQGf0KEGXZbnCgkzz7kvafS9fvbZMT5UUCO7cBeqY3I8WBDhkOlBEGDGq9
+# WhIM8ZeewN6v55vYON3g/39hTZKwvbAlBKmlaMBZ/1TdrVCYQBxUs0Ypr0da1j1X
+# DNMi2Wl4U0EO2yaCfkEUCxqnL0HcfF8vR83UaUE8H3Ui0GK0TT71GQjUCKGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQyMjJaMC8GCSqGSIb3DQEJBDEi
-# BCC1M3ZtDWDHmSEQJ9P53X3dqsDK1HyFBd/AD86aTuseeDANBgkqhkiG9w0BAQEF
-# AASCAgCbVVfbo3dcRHnQT+FuQe2x5cubJn8AbbZyG2S8YSY7+j2mmP66QV4RjHAO
-# X8G1y1ZPRgRDfntiHXhyk/sm+oG1PyM1Yl8T0YAMPtPaMqQAQvu6J5/AnuuHb2Jx
-# v9SEB+wEShN6IsYf7S4Kn7d2OfxbI5pvb+KbTQ7hauNiIlIT7LTjlsBBQtb0r82a
-# +FaEFNoXcCvwTplXlcX3joDqNm2aVrHmQrcqDGiID69QKOTArJ3+T56B/RMcmjJa
-# 3H2zcaBUtu5fgIBBvio3Gfcro3nlb9c049MOMVtDQA3HwofOx3AG3suYkrc8A194
-# bTQLBceQcFu5lZAoJt4rxmlHmXHx8/yJRfoUJp/M003S+szZl24yEqmMCFzPGc2r
-# ceVf8RCRaB0aB1IFdXqO7yLtJP7s/e19OeBQWl0ZCtwm741UCewSESaAiFmrSEbf
-# LVSTHCBAxTZmWTxUooxUOD7qH9DIxor5i74Y9BD20GTRys/kVevYGBLPvTDtAin6
-# +GQ4IPQwTZzIXvTqSj0ySSrk1TtM24az/ez/gQSgvsTIhVvPoKF/CpeDZOCB4EeP
-# 2Mk67yeequiSdd5nZ5YSog83cXpgKjqtptMrpRHTdX39D3rZGUXptfFhaia8jLgQ
-# jaBn5nzBStkUyCukijBRYN172jBU+hNrH9cBBdTyNIL1RVQA9g==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
+# BCC6Yq/VKUwia8GFl+BMry21GzyYOsBrKp7B3Li99ogwXjANBgkqhkiG9w0BAQEF
+# AASCAgBk50UeDlL831wHy6Ql4+vcH1CNKZOgcK4T43tkKJKHVLCRUszWMUS+w9gV
+# x/+D1PPzHGvRKaHDBzyPquQDbczAmYNF8MXc8W13uSSFNPAISEVRYdQec8oNP61i
+# XZMVt1Ctngtkfd51Tmese1NgLZ/V1U/9PIfdcwVGb8Cju/igjZoIEM4UZAb+cQWd
+# kila888eNYkH8OCqa5GdchG2yccfjQJL5xdCKNz9zZxxJjvGXAvNwCNDuWwusPxD
+# CBB+m1yC8saUldgMGgHB07W1BNUOZ6S7rh6Kimdvn6czgbta8ML5x/7+75R8oNQQ
+# fOLPZbuwIE+igLzDexAzMfCPrSsIpdoxahgYAFvBWXn0anaZzKNheELlo7HFh2dh
+# H3pPkgxhzSvjkE2ZyP+oQYH+xJNXMQstYcAu1BEW/ruy2NsjedwsU9gbqI8RLnnw
+# Y+4rvUBsuKcZIC0I3Qb/zrg6bGKGuFbOsoRAPyfhD+TG4ozvEw9jD0hPOJ7JDEbF
+# wWxmuFaouUkIFPcWr77P4HVdJ9295SQ/q/AqZ+X7diMRqDfYHKbYjVkSHv6+1Ra0
+# 5eUfABY2PMxTtEqDdjx6J9f5u0vx11dcTIkCtwn0f7BieEoJ5W7ZCxO9VxCwYNMY
+# /Y+D0tJGxC1G0HyLl3szn1x1ypJHlSu3KG5mAsDz0lHzyRr5jQ==
 # SIG # End signature block

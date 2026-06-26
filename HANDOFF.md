@@ -1,8 +1,8 @@
 # HANDOFF — UEFI CA 2023 ConfigMgr Baseline
 
 > Author: Eden Nelson ([edennelson](https://github.com/EdenNelson))
-> Last updated: 2026-06-23
-> Status: **Signed, functionally tested on Windows VM (17/17 PASS). PSScriptAnalyzer clean (0 errors, minor warnings documented). Not yet validated in ConfigMgr.**
+> Last updated: 2026-06-25
+> Status: **Signed, parsed clean, rebuilt in ConfigMgr site CTA, and provider-verified as 18 script CIs + baseline. Re-verified live 2026-06-25 from the ConfigMgr console now installed on the working machine EN-DEV-NWRESD-0 (see §8). Ready for pilot testing with the deployment caveats below.**
 
 This document tells a person or agent exactly what exists, what has been tested, what has **not**, and
 the ordered steps remaining. Pair it with [PLAN.md](PLAN.md) (design) and
@@ -16,15 +16,16 @@ A complete ConfigMgr compliance solution of **18 single-purpose CIs** for the Se
 rollout (CVE-2023-24932 / KB5025885), tracking the full sequence (DB/boot-manager → revocation → SVN)
 plus the blocker tests.
 
-Inventory (25 files): 21 `.ps1`, 1 `.psm1`, 3 `.md` + 2 new tooling scripts under `Tools\`.
+Inventory now includes 34 signed PowerShell files across the ConfigMgr CIs, remediations,
+example rollout scripts, and tools, plus the project notes/runbooks.
 
 | Area | Files |
 |---|---|
 | Design / root | [PLAN.md](PLAN.md), this HANDOFF.md |
 | Runbook | [ConfigMgr/README.md](ConfigMgr/README.md) |
-| Discovery scripts (17) | `ConfigMgr/Steps/STEP-01..18/Discovery.ps1` (STEP 08 has none) |
-| Remediation (1) | [STEP-07 Remediation.ps1](ConfigMgr/Steps/STEP-07-SecureBootUpdateTask/Remediation.ps1) |
-| Registry driver doc | [STEP-08 Setting.md](ConfigMgr/Steps/STEP-08-AvailableUpdates/Setting.md) |
+| Discovery scripts (18) | `ConfigMgr/Steps/STEP-01..18/Discovery.ps1` |
+| Remediation (5) | STEP 07, STEP 08, STEP 14, STEP 15, STEP 17 |
+| Registry driver reference | [STEP-08 Setting.md](ConfigMgr/Steps/STEP-08-AvailableUpdates/Setting.md) |
 | Builder + export | [Build/New-UefiCa2023Baseline.ps1](ConfigMgr/Build/New-UefiCa2023Baseline.ps1) |
 | Authoring reference | [Common/SecureBootDetection.reference.psm1](ConfigMgr/Common/SecureBootDetection.reference.psm1) |
 | Signing tool | [Tools/Sign-Scripts.ps1](Tools/Sign-Scripts.ps1) |
@@ -35,13 +36,13 @@ Inventory (25 files): 21 `.ps1`, 1 `.psm1`, 3 `.md` + 2 new tooling scripts unde
 ## 2. Testing performed
 
 ### 2.1 Static parse validation — PASS
-- Tool: `[System.Management.Automation.Language.Parser]::ParseFile()` on all 19 `.ps1` + the `.psm1`.
+- Tool: `[System.Management.Automation.Language.Parser]::ParseFile()` on all 34 `.ps1`/`.psm1` files.
 - Result: **0 parse errors.**
 - Fix applied during testing: the reference `.psm1` had a nested `#>` inside a doc-comment example that
   prematurely closed the block comment (3 parse errors) — reworded and re-verified clean.
 
 ### 2.2 Output-contract smoke test (macOS) — PASS
-- Ran each of the 17 `Discovery.ps1` in a child `pwsh` on macOS (no registry, no Windows cmdlets).
+- Ran each of the then-existing 17 `Discovery.ps1` files in a child `pwsh` on macOS (no registry, no Windows cmdlets).
 - Result: **every script emitted exactly one stdout line** and threw no unhandled exception — proving
   the single-line ConfigMgr contract and the try/catch fallback paths hold even in a hostile host.
 - Observed macOS fallback values (expected — real signals only evaluate on Windows):
@@ -70,7 +71,7 @@ Get-ChildItem ./ConfigMgr/Steps -Recurse -Filter Discovery.ps1 | ForEach-Object 
 
 ### 2.3 Signing (2026-06-23) — COMPLETE
 
-All 29 scripts (19 `.ps1`, 1 `.psm1`, 9 `ExampleRolloutScripts`, 2 `Tools`) signed with
+All 34 PowerShell files are signed with
 `CN=Eden Nelson` (thumbprint `5DDA731485FA5A0CEAE0BF00D87AB19757F8F30D`, valid to 2027-03-25) and
 countersigned with an RFC 3161 timestamp via DigiCert. 10 files that contained non-ASCII characters
 were re-saved with a UTF-8 BOM to fix a PowerShell 5.1 encoding risk (scripts without BOM are read as
@@ -78,21 +79,22 @@ system ANSI code page, causing multi-byte chars to be misinterpreted as string d
 
 To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
 
-### 2.4 Functional discovery testing on Windows VM (2026-06-23) — 17/17 PASS
+### 2.4 Functional discovery testing on Windows VM (2026-06-23 historical suite) — 17/17 PASS
 
 - Tool: `.\Tools\Invoke-TestSuite.ps1` (elevated 64-bit powershell.exe child per step).
 - Device: Windows 11 build 26100, UEFI + Secure Boot enabled.
-- Result: **17/17 PASS** — every script emitted exactly one stdout line.
+- Result: **17/17 PASS** for the then-existing discovery suite — every script emitted exactly one stdout line.
 - Observed device state:
 
   | Step | Token | Meaning |
   |---|---|---|
   | 01–14, 17–18 | `Compliant` | All eligibility, cert, and BitLocker checks passing |
-  | 15 | `RebootRequired: revocation pending a reboot to finalize` | Revocation has been applied (DBX updated), waiting on reboot |
-  | 16 | `RebootRequired: SVN update pending a reboot to finalize` | SVN has been applied, waiting on reboot |
+  | 15 | `NotRevoked: Windows Production PCA 2011 not yet present in DBX` | Revocation never staged on this device |
+  | 16 | `NotApplied: SVN update (event 1042) not recorded` | SVN never staged on this device |
 
-  Steps 15 and 16 are non-compliant tokens with the right format — the scripts are working correctly;
-  this device needs a reboot to finalize. The STEP 7 task was `Compliant` (task enabled).
+  STEP-15/16 non-compliant is correct: the firmware ground truth (DBX read) shows revocation + SVN were
+  never staged here. The 2026-06-23 run first misreported these as `RebootRequired:` from stale 1800/1801
+  events; the event-freshness fix corrected them (see TEST-NOTES §2). The STEP 7 task was `Compliant`.
 
 ### 2.5 PSScriptAnalyzer lint (2026-06-23) — 0 errors, 9 warnings (all accepted)
 
@@ -110,7 +112,7 @@ To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
   - 6x `PSAvoidUsingEmptyCatchBlock` (STEP-04, 05, 06, 17, 18) — added `$null = $_`
   - 1x `PSUseShouldProcessForStateChangingFunctions` on builder — suppressed via `[Diagnostics.CodeAnalysis.SuppressMessageAttribute]` inside `New-ScriptSettingDigest`
   - 1x `PSUseSingularNouns` on builder — renamed `Write-ConsoleAuthoringSteps` → `Write-ConsoleAuthoringStep`
-  All 6 affected scripts re-signed after fixes. Confirmed 17/17 Discovery scripts still PASS.
+  All affected scripts were re-signed after fixes. The current 34-file signing and parse checks also pass.
 
 ### 2.6 Re-run commands
 
@@ -132,18 +134,20 @@ To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
 | Gap | Status | Where to run |
 |---|---|---|
 | **STEP 7 remediation** | Not tested — requires a device where the task is actually disabled | Windows test device with task disabled/missing |
-| **64-bit relaunch path** | Not explicitly exercised — use `-Use32Bit` flag on `Invoke-TestSuite.ps1` | `.\Tools\Invoke-TestSuite.ps1 -Use32Bit` |
-| **Builder + `.cab`** | Needs a CM site + `ConfigurationManager` module | Lab ConfigMgr site |
+| **64-bit relaunch path** | Historical 2026-06-23 `-Use32Bit` suite passed; re-run after future discovery-script edits | `.\Tools\Invoke-TestSuite.ps1 -Use32Bit` |
+| **Builder (direct to site)** | DONE 2026-06-25 in `CTA`: rebuilt to **19 CIs + 3 baselines** (Main 18 / Reboot-MW 19 / Ship-Readiness 7), CAB removed, readability applied. Provider-verified: membership, remediation on 07/08/14/15/17 + reboot CI, `Is64Bit` all true. | Re-run after builder edits |
 
 ---
 
 ## 4. Remaining steps (ordered)
 
-1. **[DONE] Sign all scripts** — all 29 scripts signed with timestamps. See `Tools\Sign-Scripts.ps1`
+1. **[DONE] Sign all scripts** — all 34 PowerShell files signed with timestamps. See `Tools\Sign-Scripts.ps1`
    for ongoing use. Re-run after any edit.
 
-2. **[DONE] Functional discovery testing** — 17/17 PASS on Windows VM. See section 2.4 for device
-   state. Test `-Use32Bit` path still pending.
+2. **[DONE historically] Functional discovery testing** — 17/17 PASS on Windows VM for the
+   then-existing suite, including the `-Use32Bit` path. Re-run the functional suite after future
+   discovery/remediation edits; current ConfigMgr readiness is based on the 2026-06-24 provider
+   verification in section 4.5.
 
 3. **[DONE] PSScriptAnalyzer** — 0 errors, 9 warnings (all accepted / false positive). See section 2.5.
 
@@ -151,15 +155,15 @@ To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
    - STEP 1 `$SupportedBuilds[*].MinUbr` — set to your July 8, 2025 (or later) CU revision.
    - STEP 5 `$Incompatible` — add products beyond Symantec Endpoint Encryption.
    - STEP 6 `$MinEspFreeMB` — ESP free-space threshold.
-   - STEP 8 staged `AvailableUpdates` values your environment enforces (doc only).
+   - STEP 8 staged `AvailableUpdates` values your environment enforces.
 
-5. **Validate the builder** in a lab: `.\ConfigMgr\Build\New-UefiCa2023Baseline.ps1 -SiteCode XXX -WhatIf`,
-   then a real run. Confirm 17 CIs + baseline created and the `.cab` imports via **Import Configuration
-   Data**. If digest injection fails, re-run with `-ScaffoldOnly` and follow
-   `Build/Export/Console-Authoring-Steps.md`.
+5. **[DONE] Validate the builder in ConfigMgr**: site `CTA` on `sccm-mp-02.intra.cascadetech.org`
+   now has baseline `UEFI CA 2023 - Secure Boot Rollout` (`CI_ID 17654147`) with 18 provider-verified
+   script CIs. The builder writes baselines directly to the site — no `.cab` export.
 
-6. **Pilot-deploy** the baseline to a small test collection; confirm the report distinguishes
-   `Compliant` / `RebootRequired` / `PatchRequired` / `Blocked` / `NotApplicable`.
+6. **Pilot-deploy** the baseline to a small test collection. If remediation should run, check
+   **Remediate noncompliant rules when supported** on the baseline deployment. Confirm the report
+   distinguishes `Compliant` / `RebootRequired` / `PatchRequired` / `Blocked` / `NotApplicable`.
 
 7. **Drive the rollout** stages externally (GPO / rollout mechanism), watch the outcome CIs (9–13, 15,
    16), and complete the pre-revocation safety checklist in the README **before** `0x80` / `0x200`.
@@ -170,9 +174,8 @@ To re-sign after any edit: `.\Tools\Sign-Scripts.ps1`
 
 Any agent continuing this work must preserve:
 
-- **No reboots in remediation.** Only **STEP 7** remediates (enable/create the task). Every other step is
-  report-only; a needed restart is reported as a `RebootRequired: …` value, never actioned.
-- **The baseline never writes `AvailableUpdates`** and never drives the cert update.
+- **No reboots in remediation.** Only **STEP 7, 8, 14, 15, and 17** remediate, and each is gated.
+  A needed restart is reported as a `RebootRequired: ...` value, never actioned.
 - **One line of stdout per discovery script**; compliance rule is *value Equals `Compliant`*. A
   not-applicable condition returns `Compliant` (so the owning gate reports the real finding, no double noise).
 - **Self-contained scripts** — helpers are inlined; nothing dot-sources the reference `.psm1` at runtime.
@@ -185,23 +188,91 @@ Any agent continuing this work must preserve:
 
 ## 6. Known caveats / risks
 
-- **`SDMPackageXML` digest is version-sensitive.** The builder's [New-ScriptSettingDigest](ConfigMgr/Build/New-UefiCa2023Baseline.ps1)
-  template targets ConfigMgr Current Branch; if a site rejects it, `-ScaffoldOnly` + the console manifest
-  is the guaranteed path. This is the highest-uncertainty piece.
+- **ConfigMgr authoring should still be provider-verified after changes.** The builder now uses supported
+  ConfigurationManager cmdlets for script settings/rules, but rerun the provider verification before
+  deploying a newly rebuilt version.
 - **STEP 16 (SVN)** detection is event-based (Event 1042), which can age out of the System log on
   long-lived devices — best-effort by design (the SVN firmware update is also optional per Microsoft).
 - **STEP 14 (BitLocker)** confirms a local recovery-password protector exists; it does **not** prove the
   key is escrowed to AD / Entra ID / Intune — confirm escrow server-side before revocation.
 - **STEP 17** suppresses firmware-error events 1795/1796 once `UEFICA2023Status=Updated` to avoid
   stale-error noise; KEK/known-issue/backoff/opt-out signals are always evaluated.
-- **STEP 8** is intentionally excluded from the baseline builder (it is a registry/driver doc, not a CI).
+- **STEP 8** is a script CI with gated remediation. `Setting.md` remains only a reference for the
+  AvailableUpdates/WinCsFlags behavior.
 
 ---
 
 ## 7. Decisions already locked (don't re-litigate without the user)
 
-Full rollout **including** DBX revocation **and** SVN; `AvailableUpdates` report-only; only STEP 7
-remediates; OS scope Win10 22H2 + Win11 22H2/23H2/24H2/25H2 **client only**; third-party steps
+Full rollout **including** DBX revocation **and** SVN; STEP 8 verifies enrollment and remediates with
+gated `WinCsFlags /apply`; remediating steps are STEP 7/8/14/15/17; OS scope Win10 22H2 + Win11
+22H2/23H2/24H2/25H2 **client only**; third-party steps
 **conditional**; reboot-needed surfaced via the compliance Current Value + CI name (no extra inventory
-field). Rationale and the authoritative KB5025885 facts (staged values `0x5944`/`0x80`/`0x200`; success
+field). Rationale and the authoritative KB5025885 facts (staged values `0x5944` then `0x280` (revoke + SVN); success
 events `1036`/`1799`/`1037`/`1042`) are in [PLAN.md](PLAN.md).
+
+---
+
+## 8. Live-site access & re-verification (2026-06-25)
+
+> Cross-harness operational notes. Anything in this section is verified live against the ConfigMgr
+> provider, not just inferred from the source tree.
+
+### 8.1 Environment change — the console is now local
+
+The working machine **`EN-DEV-NWRESD-0`** (Windows 11 build **26100.8655**, user `NWRESD\nelson.admin`)
+now has the **ConfigMgr Admin Console + `ConfigurationManager` PowerShell module v5.2509.1036.1500**
+installed (`SMS_ADMIN_UI_PATH` = `C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole\bin\i386`).
+
+This **supersedes** the earlier project note that this box had no module and that builder validation
+"needs a separate lab site server." The builder, provider queries, and CAB export now run **locally
+here**. (Note this is the same machine as the lab test VM — it gained the console since the earlier note.)
+
+### 8.2 Connect to the site (read-only or authoring)
+
+```powershell
+Import-Module (Join-Path (Split-Path $env:SMS_ADMIN_UI_PATH) 'ConfigurationManager.psd1')
+# A CMSite drive 'CTA' auto-resolves on import (no manual New-PSDrive needed):
+Set-Location 'CTA:\'                      # CTA -> sccm-mp-02.intra.cascadetech.org (site 5.00.9141.1000)
+$CMPSSuppressFastNotUsedCheck = $true     # silence the -Fast lazy-property warning when reading SDMPackageXML
+```
+
+The CMSite provider/drive only exists **after** the module is imported in that same PowerShell process
+(tool calls don't share shell state — import in every call that touches `CTA:\`).
+
+### 8.3 Live state verified 2026-06-25 (read-only)
+
+| Item | Value |
+|---|---|
+| Baseline | `UEFI CA 2023 - Secure Boot Rollout`, **CI_ID 17654147** (v2, modified 2026-06-24) |
+| CIs | **18** present, IDs 17654078–17654146 (v4) |
+| 64-bit | all 18 `Is64Bit="true"` |
+| Remediation bodies | exactly **STEP 07, 08, 14, 15, 17** (matches design) |
+| Platform scope | x64/ARM64 Windows 10 & 11 (client) |
+
+No drift from the documented 2026-06-24 build in CI count, remediation set, 64-bit flag, or platform scope.
+Also note 26100.8655 is **above** the STEP-01 patch floor (26100.4652), so this machine is patchable-compliant.
+
+### 8.4 Provider / digest inspection gotchas (save the next agent the dead ends)
+
+- Baseline cmdlet is **`Get-CMBaseline`**, *not* `Get-CMConfigurationBaseline` (the latter does not exist
+  in this module). CIs are `Get-CMConfigurationItem`.
+- `[xml]` **dotted navigation into `SDMPackageXML` returns empty** — the DCM digest is namespaced.
+  Inspect with **regex over the raw `[string]$ci.SDMPackageXML`** instead of `$xml.Path.To.Node`.
+- There is **no `Remediate="true"` rule attribute** on a script CI. Remediation enablement = the presence
+  of a **`<RemediationScriptBody>`** node in the digest. Whether it actually *runs on clients* still depends
+  on the baseline deployment's **"Remediate noncompliant rules when supported"** checkbox.
+- 64-bit is serialized as **`Is64Bit="true"`** on the `ScriptDiscoverySource` element (not `RunAs64Bit`).
+- Script bodies are in **`<DiscoveryScriptBody>`** / **`<RemediationScriptBody>`**.
+
+### 8.5 OPEN ITEM — repo↔site script-body sync is unconfirmed
+
+The script *bodies* stored in the live CIs were authored in the **2026-06-24** build. There is
+**uncommitted local work since then** (new STEP-08/14/15/17 `Remediation.ps1`, builder rewrite to supported
+cmdlets, re-signing). It has **not** been confirmed that the live CI bodies are byte-identical to the current
+local `.ps1` files.
+
+**Before pilot deploy**, confirm sync: for each step, diff the live `DiscoveryScriptBody` /
+`RemediationScriptBody` against the local file, normalizing CRLF→LF.
+- A **SIG-block-only** diff ⇒ the live build predates the latest re-sign; rebuild from local to refresh.
+- A **logic** diff ⇒ the live baseline is **stale** and must be rebuilt before deploying.

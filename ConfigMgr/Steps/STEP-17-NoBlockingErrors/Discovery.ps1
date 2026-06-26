@@ -8,11 +8,14 @@
       - Missing OEM PK-signed KEK            (event 1803)
       - Device-class known issue, e.g. HP Sure Start  (event 1802, SkipReason KI_<n>)
       - Firmware returned an error applying the update (events 1795 / 1796)
+      - A servicing error code recorded      (Servicing\UEFICA2023Error - persists after events age out)
       - Update retry backoff                 (Servicing\DeviceAttributes\CanAttemptUpdateAfter in the future)
       - High-confidence auto-path opted out   (SecureBoot\HighConfidenceOptOut = 1)
 
-    Firmware error events 1795/1796 are suppressed once UEFICA2023Status = 'Updated'
-    (they would be historical from the DB/boot-manager stage).
+    Blocking events are suppressed once a later success event (1036/1037/1042/1799) proves
+    the rollout advanced past them, so stale 1802/1803/1795/1796 events do not keep reporting
+    non-compliance. Firmware errors (1795/1796) are additionally ignored once
+    UEFICA2023Status = 'Updated' (historical from the DB/boot-manager stage).
 
     Emits ONE line; rule = value Equals 'Compliant'.
       Compliant            -> no blocking errors or stalls detected
@@ -35,6 +38,14 @@ function Get-LatestEvent {
     } catch { return $null }
 }
 
+function Test-CurrentBlocker {
+    # A blocking event is only current if it has NOT been superseded by a later
+    # success/progress event. Once the rollout advances past a blocker, the stale event
+    # must not keep reporting non-compliance.
+    param($BlockerEvent, [datetime]$ProgressTime)
+    return [bool]($BlockerEvent -and $BlockerEvent.TimeCreated -gt $ProgressTime)
+}
+
 $sbRoot      = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot'
 $sbServicing = "$sbRoot\Servicing"
 $sbDevAttr   = "$sbServicing\DeviceAttributes"
@@ -48,22 +59,43 @@ if ($null -eq $sb -or [int]$sb -ne 1) {
 $status = [string](Get-RegValue -Path $sbServicing -Name 'UEFICA2023Status')
 $issues = New-Object System.Collections.Generic.List[string]
 
+# Progress watermark: the newest success event proves the rollout moved past earlier
+# blockers, so any blocking event older than it is historical and must be ignored.
+#   1036 DB applied | 1799 boot manager applied | 1037 revocation applied | 1042 SVN applied
+$progressEvent = Get-LatestEvent -Id @(1036, 1037, 1042, 1799)
+$progressTime  = if ($progressEvent) { $progressEvent.TimeCreated } else { [datetime]::MinValue }
+
 # Missing OEM PK-signed KEK (blocks the whole chain).
-if (Get-LatestEvent -Id @(1803)) {
+if (Test-CurrentBlocker (Get-LatestEvent -Id @(1803)) $progressTime) {
     $issues.Add('MissingKEK: OEM PK-signed KEK not available (event 1803)')
 }
 
 # Device-class known issue (e.g. HP Sure Start) — capture KI_<n> from SkipReason.
 $ev1802 = Get-LatestEvent -Id @(1802)
-if ($ev1802) {
+if (Test-CurrentBlocker $ev1802 $progressTime) {
     $ki = if ("$($ev1802.Message)" -match 'SkipReason:\s*(KI_\d+)') { $matches[1] } else { 'KI_unknown' }
     $issues.Add("KnownIssue: $ki blocking mitigation (event 1802)")
 }
 
 # Firmware update errors — only relevant while the DB/boot-manager stage is incomplete.
 if ($status -ne 'Updated') {
-    if (Get-LatestEvent -Id @(1795)) { $issues.Add('FirmwareError: firmware returned an error applying the update (event 1795)') }
-    if (Get-LatestEvent -Id @(1796)) { $issues.Add('FirmwareError: error code logged applying the update (event 1796)') }
+    if (Test-CurrentBlocker (Get-LatestEvent -Id @(1795)) $progressTime) { $issues.Add('FirmwareError: firmware returned an error applying the update (event 1795)') }
+    if (Test-CurrentBlocker (Get-LatestEvent -Id @(1796)) $progressTime) { $issues.Add('FirmwareError: error code logged applying the update (event 1796)') }
+
+    # Direct servicing error signal. UEFICA2023Error persists in the registry even after the
+    # 1795/1796 events age out of the System log, so it catches an error a log-only check misses.
+    $svcErr = Get-RegValue -Path $sbServicing -Name 'UEFICA2023Error'
+    if ($null -ne $svcErr) {
+        $errNum = [int64]0
+        $isNum  = [int64]::TryParse("$svcErr", [ref]$errNum)
+        $nonZero = if ($isNum) { $errNum -ne 0 } else { "$svcErr".Trim() -ne '' }
+        if ($nonZero) {
+            $errText = if ($isNum) { '0x{0:X}' -f $errNum } else { "$svcErr" }
+            $errEvt  = Get-RegValue -Path $sbServicing -Name 'UEFICA2023ErrorEvent'
+            $evtPart = if ($errEvt) { " (event $errEvt)" } else { '' }
+            $issues.Add("ServicingError: UEFICA2023Error=$errText$evtPart")
+        }
+    }
 }
 
 # Retry backoff — CanAttemptUpdateAfter is a FILETIME (REG_BINARY or REG_QWORD).
@@ -94,8 +126,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUXtm8T/YuCAWFaTJlgReq51PX
-# 9/6gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUmetUNFmxKLwCbBHMiEii4SAc
+# Q9ugghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -235,28 +267,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUs9utSXpvPfFAmuid
-# WnNTW3Ko7XwwDQYJKoZIhvcNAQEBBQAEggEAuQ0Rtth1wbI8eDqGtJadNxP3PcND
-# 7L9X4wl3VoIE5vxwRzgmb0Ad/madb5QQbZmyc1/P2ktxyydgsA1tTuMxkjtDHwPb
-# Efaf6KlTtSzk0vIY15lXnL5+DYgvm5tQ5wtgjgGcpvYct6Y3uV3DsNnhCzwY7Qmq
-# OpyPBLuASQdPzBlhafzcvNL1+VeM7gQem3iNsEwevaGWxFVAgprUAH5GVLt0ehHx
-# zI13mm85iaEPy9sqy0C7dm8LhDSkQ1eKnl3JswX5lLj/KHV+IumcjsakEm1zwMNd
-# efqTvKS3iIRi3Wrkz9whRyyeSkiwEQDqSiZVzx34u6WoRn+TrJ9Kf4iMBqGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUPI6yi3masOHhXuV+
+# WuE8kyWkYeYwDQYJKoZIhvcNAQEBBQAEggEArMIWpR4S4ytdCA6+0UqhUy//Sk/b
+# TKbF/U/Kdu/sWY34B7I7XUltQ5MbCKHd7qT6nvxYjg3j1zlhECbLOG8dSr+y/NuJ
+# EM6dQffGb5z0iE7OKGawjcaSCdNt3ejoGrxgUV5rOfAB9D7rGsBGLOBN8ngCM9k6
+# PKSMt5iVIoK1AO9ODrofG8peC3mQ9liJ+rTLI0+Sn9+gPYcPPdF/3ifDPdsXxcZZ
+# YHCF7FrM/Ji1Vyn8MFJRmRqTQ3J+pXeK0fyh9f2fJvHEmn5xNaiYtELRdwkMzgAp
+# fna9FTPcpk4UtOf/NMd6skAxCJQKgWONAbcU7SXMqvWHoHsS9bWmabWxdKGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjU1MjZaMC8GCSqGSIb3DQEJBDEi
-# BCAi+gZfCYZqliGk0pqGsiNxFgCJ7AFg/DWPxJDPJHYPAjANBgkqhkiG9w0BAQEF
-# AASCAgC1Auhx2dcKiJxiDA8al9v0D8XUySXVmR3vhtfeTlqWAsvmL9zEEbl7TcUs
-# OGMzo7dol4cZHoWJ0ut4+n+OPDiyfKEWjXxWZSHyyAe/nbDxBSXaL8sYdoAtHe4t
-# Ak4mlBnYmoAVH8f5vOvO0L9tvzaiuydROx+x2wMCAiSqq2h21Du6xaMfJIT7tQS7
-# E9elQWYzKQS+jtFMI2WtiearWYIpbYX2kstNCnI50Raj/qEyjGwe2tq5rIa3vaWA
-# co+pQxlWw+UrDqP9CqoXPzHkmlKD9GSuThSCyWZXoNq7dqZHRiFj1Zgk3AWyXdf3
-# rzzxJbsagiv0JL8G/YezTdfH+i/3Vhg5iC3Pi7koZXx6Na5Fg83XPKuUL6yxcL2f
-# GGFhREN5JxhIjPQ82aldvv0Y3NKsdvry7fknX15JK0IyXcL2qAxMZkGt/QxH+ftD
-# 6qfqO3rnAQ6nKvlOqunpi6j9efRHYwO/fKC1+2eonNPQq2rJZ7u+/UuDcGXbE8iO
-# CJ4ihY9GDX1QPK/HXUqGclgCRyaTS62vzGm92pwezK1p9IXFUd4cmPsYdxNGoUcY
-# eB+4QV/4Bqtwmp+TT5dgqLHkikfM+jXPA552BsRjrLiirE2PqHQHYXACnNyxsCuT
-# ddNG9Rh9JrFVAolUGpUCnc8Ejvcv025yILkoHMNi+onjQkrGXg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDFaMC8GCSqGSIb3DQEJBDEi
+# BCCwXzE9BpZg59R4BKi4CR4K71NbPEXCKCw5NgXKsJSTpTANBgkqhkiG9w0BAQEF
+# AASCAgA09bsxoOYkVrW189aDX6SiIUmGAGWKTm5JDALhYRg8rzkosXAb20I8Xnmp
+# hzh/eBrvIyX+ObVaiMPEbthQsOlotmVsbSKr/U7Oy6LMsnTeG7rLhimpvKklbNb2
+# DA58CN1lzO1yHkavHgzMpsjOruCAiB/nol4hfu9s+3hx5kI+CVdD6Hsp7rPrU6Nq
+# OzLZ/fTRrlyFFlf2xAGt/vNklSZqpd/VpQE5CVoyJICt9Fu+53JdWxt87VTn3JGK
+# spJxewMQ9dN736bsCMXwAsFqyyDR29zl55yR1AianTB2oyoUkM+1c1V+o5fLd26L
+# 7ZfjjWdOVcN3phdCvUoavlNUcpkKkNzMn/kJy3Vbsz7Ac/31nD7FGUjJrJE806Fl
+# 1gXjVIiwi5bZ6gUtJUElOAdvIgiwkIhA3JErIZQaUUdZNu3cWlXfsBt4A+fktViv
+# YTSgfIxFX3E63mDeflN4abxMbvxcBSYMs604E7giyoEjb/DSUP7MzExxZZpnIfKg
+# cvxSvVuFowIAP6rANePFGmthtukZB1XvmubN2WyCdXvZaCN8VFnrk3Tn3jkw+JiU
+# 5528hH+P94Tdm2/zMUo40h5C2t7u5pOogncw3ryrbKhSzI1b75Y7PnawksPDgzSK
+# KaNVLJuulkgRMru9zvEa6/H7oSI40CfRmBcFFpBRpt2a4MLfBQ==
 # SIG # End signature block

@@ -13,7 +13,7 @@
 
     Emits ONE line; rule = value Equals 'Compliant'.
       Compliant            -> 2011 PCA present in DBX (or Secure Boot off, STEP 3 owns)
-      RebootRequired: ...  -> revocation applied this session, reboot pending (1800/1801)
+      RebootRequired: ...  -> not yet in DBX, reboot pending (1800/1801 newer than last boot)
       NotRevoked: ...      -> not yet revoked (expected until you enforce revocation)
       NeedsReview          -> could not read the UEFI DBX
     Report-only. NEVER initiates the revocation and never reboots.
@@ -24,7 +24,15 @@
 $logic = {
     function Get-RegValue { param($P, $N) try { (Get-ItemProperty -Path $P -Name $N -ErrorAction Stop).$N } catch { $null } }
     function Get-UefiText { param($V) try { [System.Text.Encoding]::ASCII.GetString((Get-SecureBootUEFI $V -ErrorAction Stop).bytes) } catch { $null } }
-    function Test-EventPresent { param($Id) try { ((@(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = $Id } -MaxEvents 50 -ErrorAction Stop)).Count -gt 0) } catch { $false } }
+    function Test-RebootPending {
+        # 1800/1801 only count as a pending reboot when the newest such event is AFTER the
+        # last boot; a historical event already satisfied by a restart is not a pending reboot.
+        $lastBoot = $null
+        try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
+        $ev = $null
+        try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) | Sort-Object TimeCreated -Descending | Select-Object -First 1 } catch { $null = $_ }
+        return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
+    }
 
     $sb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
     if ($null -eq $sb -or [int]$sb -ne 1) { Write-Output 'Compliant'; return }
@@ -34,7 +42,7 @@ $logic = {
 
     if ($dbx -match 'Microsoft Windows Production PCA 2011') {
         Write-Output 'Compliant'
-    } elseif (Test-EventPresent @(1800, 1801)) {
+    } elseif (Test-RebootPending) {
         Write-Output 'RebootRequired: revocation pending a reboot to finalize'
     } else {
         Write-Output 'NotRevoked: Windows Production PCA 2011 not yet present in DBX'
@@ -55,8 +63,8 @@ if (-not [Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSyste
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUa7zsvm1R8vZzcCLAF5I9OK4t
-# o7egghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUzE+Hzb0yLyVasjVUjcmN4ryo
+# r1ugghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -196,28 +204,28 @@ if (-not [Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSyste
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU/6uYFo6Y7elLuqNE
-# 6tZak132VgQwDQYJKoZIhvcNAQEBBQAEggEAZD9YYtq+UwnOkDCKNl4tt3YiJlV2
-# qLiPdX25uIal3T7sBQgS8idHPKfjyQ/Nk1/rmyMJBR6sxitLIjl+H9u/APzes2Xb
-# IUyhNPhpXrKwVllG28nobKOyEwOqdfifpzy/D9/T7X1YEtvZp/oDham8YQoVq1OY
-# cOFDzKYB5b9NZaBsjaVrdQEt2H3ABo1DPPt3MCNO45307K9/ADvVB8tHt0D7K0XO
-# WuvE9mnsbWF7ynXexZ5QqKsHWstEeJzg34gRm8m99/jt88m6jOijOdvRuCLXuwwu
-# Xn8vKF4W0OoqZU9ra5PCgTSsHPZ4gJovTktQ0jqEsy1Yvk7loqvPFzRVD6GCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUo/QGY1/nwrFbQVBZ
+# KKQyCSZRvzMwDQYJKoZIhvcNAQEBBQAEggEAOh3l3V1XAkujS6EghgjISW8AerQ9
+# Z5y9ASYhaenBlCnP15DwzISn5nXCZwZEEW8GJSajX+1I0M2VwGs+Syg187+mIhKK
+# 6c6B5Zw2J9V1Gizbk49wgbgVBXRajVtl/+VjinamhdfyV/bopCX47kA2diJry+dH
+# Sd8gOGxIQvyOpfOMzWjeOGN2Tl/IMgmBx5tqzepcmwfUP8o+8rW+tgYrgOzPRsc8
+# nv/O0rxDqJMNyp1Md4MLYjfM9dF9azEUpfRZXLzy5vqeqrypADjQJJ7c/CR4KLic
+# GHRJjM/VKAlW8Ni1jc5vktB7wvfnFvW/34+eTVUkm9pMp4V5atLAEh6CT6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQyMjNaMC8GCSqGSIb3DQEJBDEi
-# BCDTDbexaAW4/B9ua1InCcrZO8N48ZmO3GCIrz11NL37+zANBgkqhkiG9w0BAQEF
-# AASCAgC4jrin381yTedIr5aKIaVI23r5bsf2TzjWsOENXCKedvgPUZI1LcDFI74Q
-# 6jjpu5X1Vtzn9o3ocQyi1z66g5evSbKts9UHTOeMs604eqSHZMs+OjFx+fu3Cxs4
-# bOveU6BXiNeTNvDK2xgC/XkYZTMDWq6UNV9Rq6Xf5FkqLeq7OJ8ePt7AGeEbSJpR
-# NNDXz3HOAPYvUf+i7ULZ9yDllDSSVWZSMdpymkCVwKGSpknE75n6xbEK8o7PEdKZ
-# rBmtCS0QLFGsPzHFsv24qDEA/W2RYNgU38zWZVHztkW7tkjXiYbLi0QgDcgt+ibU
-# 0RsIPfcS40MrW1J4i/nNpWeqFCXdrT4TZsEO5YA6kmwSI+ROaF+CQ7dXLTkYgdxb
-# 3sjKTRfO/h7ufryFoRuMLP+2ox3FDM9nTV6kT9NDiiCNQCk7U6KiczpocsfPyIWp
-# IJqB2QVbzgAovgbTNG13G0/SO18TGfl0bh0Sc4FtSPNUW4CWROyp4pGQjEUnhboI
-# SwSXqLAQmFxjrsDMo6qxLGgAt2FdwFvxohCCp8LBXjrTgSpIDR3CZMBR4SEhG65u
-# gSjupkDTqZx1/Sbb+3S1vOnfkyqvvsOIoPZHiQOXY3QhDUMLT1bvc5SI1eughYMQ
-# NaubeR9tdewXZD/n31b5Bk2UEZBl7lc4g7vrY3TZR7IkOsvyBQ==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDBaMC8GCSqGSIb3DQEJBDEi
+# BCApRKN7MozDOtJ62x1PfXoNx5NbC4CSr8Gi6iT8Ksfs3TANBgkqhkiG9w0BAQEF
+# AASCAgDOpMHlK9gSjlY1pCjFtPCfUDg94IJpxoWOCfsnjnj7+ujSDczzD9BhW+zv
+# yAVYksz1eYHW7tXqRQM4SD9oJpAk13FwJ3I6StMyr2fzMQr2Vs3EkTzAub0BFuzT
+# DoSWbi3cl2RID/s+yMVMZj83xXbVfzJUMNnHixl7x1/l/nzjQEq+SV+7sANvrbaH
+# wPWXlcWuQc3N0knnWp7fJmwe2iCFbSZuKTdOy8LSLWqWGoWeQEzI1P+D5CWcdJGR
+# ZALjJ4g9vFFyNZFe1PcMwTpPFULyFcRVn6TUTZt+PO+BL2TU/h8lX2WX18gnxoJ5
+# qAFWWa+T/QAyDT8rx1LtXD6EIqOF1iIwrmHWpHwPotwfv342rgIAADQ2hsWXE9hh
+# v84FI6lUko9c3i00blBo5tih8AWGOvIHJiMQWI0a7gcCQ7xLSGQEtojfI6BNsoPt
+# ARadpL/UhSQc9TR7Qvr7tEeMpgZORD+I4sZi/RAqOf7uUY883eqfmGnYWwBxobKz
+# WkuMEk19GKy+dO4jOqjgOHJh+v/QV+wuRMhmoihes6MRebpb6NJ3y/niMVyq8yaF
+# FzAzopoTCBNxd6rOtYyK+jrhG02anqpWdQXlpR3n83wxCr+iVkSIB1A9k1I41Mcu
+# IdwjOQnsn45tdDo/pO/S3CJclEktqMCMUYgdcj+mzbJ3EFLmGg==
 # SIG # End signature block

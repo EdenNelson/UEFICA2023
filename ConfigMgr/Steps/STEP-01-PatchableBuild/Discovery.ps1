@@ -22,14 +22,14 @@
 #>
 
 # --- Configurable: supported client builds -> minimum UBR --------------------
-# Defaults are 0 (any revision passes) so this never false-flags out of the box.
-# CONFIRM and raise MinUbr to your July 8, 2025 (or later) cumulative update level.
+# MinUbr is set to the July 8, 2025 cumulative update - the KB5025885 baseline that delivers
+# the Secure Boot CA 2023 servicing logic. Raise to a later org baseline if desired.
 $SupportedBuilds = @{
-    '19045' = @{ Name = 'Windows 10 22H2'; MinUbr = 0 }
-    '22621' = @{ Name = 'Windows 11 22H2'; MinUbr = 0 }
-    '22631' = @{ Name = 'Windows 11 23H2'; MinUbr = 0 }
-    '26100' = @{ Name = 'Windows 11 24H2'; MinUbr = 0 }
-    '26200' = @{ Name = 'Windows 11 25H2'; MinUbr = 0 }
+    '19045' = @{ Name = 'Windows 10 22H2'; MinUbr = 6093 }  # KB5062554 (Jul 8 2025)
+    '22621' = @{ Name = 'Windows 11 22H2'; MinUbr = 5624 }  # KB5062552 (Jul 8 2025)
+    '22631' = @{ Name = 'Windows 11 23H2'; MinUbr = 5624 }  # KB5062552 (Jul 8 2025)
+    '26100' = @{ Name = 'Windows 11 24H2'; MinUbr = 4652 }  # KB5062553 (Jul 8 2025)
+    '26200' = @{ Name = 'Windows 11 25H2'; MinUbr = 0 }     # 25H2 post-dates the baseline; any build has the servicing code
 }
 
 function Get-RegValue {
@@ -41,9 +41,15 @@ $cv    = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $build = [string](Get-RegValue -Path $cv -Name 'CurrentBuildNumber')
 $ubr   = [int](Get-RegValue -Path $cv -Name 'UBR')
 $disp  = [string](Get-RegValue -Path $cv -Name 'DisplayVersion')
+$type  = [string](Get-RegValue -Path $cv -Name 'InstallationType')
+$name  = [string](Get-RegValue -Path $cv -Name 'ProductName')
 
 $result = 'Compliant'
-if ([string]::IsNullOrWhiteSpace($build) -or -not $SupportedBuilds.ContainsKey($build)) {
+if ($type -ne 'Client') {
+    $typeLabel = if ($type) { $type } else { 'UnknownInstallationType' }
+    $nameLabel = if ($name) { $name } else { 'Unknown Windows edition' }
+    $result = "UnsupportedOS: Windows 10/11 client required ($nameLabel, $typeLabel)"
+} elseif ([string]::IsNullOrWhiteSpace($build) -or -not $SupportedBuilds.ContainsKey($build)) {
     $verLabel = if ($disp) { "$build $disp" } else { $build }
     $result = "UnsupportedOS: $verLabel"
 } else {
@@ -58,8 +64,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU+q05orox7emq9EVTWPdSmLKm
-# FgWgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUPCjo5tu2uUQgQ0p82nJRBYit
+# RQagghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -199,28 +205,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUkCHNNS5TFI1hGgYn
-# kFiY6PPh+NYwDQYJKoZIhvcNAQEBBQAEggEAkPfvfqqJpLoebkXwpYlJsgVn4+tH
-# SuHNHNKKo8UPC6qKwzWbEauxVx0Bldyasm/SVKmd+Q8SbQtQZScUKGMM8/WcIunt
-# Dda+dBHCJWxlr8dJCBOr8kVyAX3bB9xZV5oos4R0l1OE27mQdGaY7Sjk4oUgK870
-# qEBn/JWR7e4ghQdPP3MaJx9GCFaKKqtJ4JdCA4j743hlCwHjcn0hkIf4+XoMn2d5
-# 4QNhr26bGBqESpncbujR7Cw/cPotO/bjUfdIFETvS+7UvuSf/V0v6jrDP6Xt1Bv9
-# XZCk8eHdm2qED71sZSKMHGYxNVXcPalrn68hoIv+bMxAdGFc5aR0fX8sFaGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUI6cFD9Z0cs2cm8af
+# 64PiV3KsIqIwDQYJKoZIhvcNAQEBBQAEggEAKMdIV82dYuzkzGrY+azXO4z0TcK+
+# eM4iLpETJCN1B4p/jrdmDhK4t63q3NHebvz0DXj9cVbi0YZzXJYNYYah4VhwT686
+# eqJT+OCQAB7gno6rpu4+PzL1UYDsZmXcjVdvP79w8LaytM1AKH1J88LJr4diwmQ1
+# h4UIAxO+jBK452d1rzDil3ELCkF51+psaFwQF170g3kgVmJm1D6J6iUevCNDeIER
+# V7O0vWG0opKlCA89ijFM1jQtUEMAwCuBvRjFQK89R59mOm06TWGaGmVtNsSdfdfP
+# fX9Q67bMxLUURhSMrcxKCIhF7gAcdc3lAVo9u/1Mf+zbF8uIjk141BqSeaGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjQyMjJaMC8GCSqGSIb3DQEJBDEi
-# BCC+LeEvl/35j37Ie4sggpZFRBAJQ3Gz62SuHBfucH1z6DANBgkqhkiG9w0BAQEF
-# AASCAgA2wRJRkAkNPEefJLPguM5AYYY8RIk8jdZOZgMmHpfm+ccDwSY9R5YTuUgA
-# 1AZoQPK0kMzohYFeuurciW+JMwkvFEahGu8qQ0YPXZP6z8uES1GsKSTsjO26iPfb
-# s/U7dhZ8tPq1TvJsuhhZdz1yXDCqcB6bMia6xPQrWwZoJLLJc6OKOzphTqBjO3dN
-# l1g4rQ5R5S6WR4oOdB22siZwy502dytEgDqcKZqFRvkcdJcKEZFQdHY8qicNrdBM
-# VX8POROo2Qd2wroHDVdyJYo4vVFAA75t6Pu6Vb+a2zfyaSeRFDMX72rX2Z0HIqAt
-# 5xBcxk6yDP7myS4Qj0tmmQzixeYtrGKlGXa1YVOZQhQumX2wicec7a3Mvrr5kirp
-# GcxqoQnSotzVua+VS6uZh2r2CS16d5i+GjtKySSwroVhKTX/qN6nGxf+YtVRQ0rT
-# NkyjQciP6XPinR0fsLDgHAcl+2jvIDaoKvE0kX3evCSSYIqELMkCtGDRUwXqE4Pf
-# 5yio3GB7qb1NQPthZYu4pu5AXiKlt0OMlISEkJqTEGJFiZZwU03IX8CPZgx0Zcoo
-# JomJCZ6/D0c/u9BovTPSUg6fPpga1AfInNmRZAxQL6iXxW4MQ0Z2c54BAyMDpNCR
-# SQe36xBoyegl+JLawVl3S8jr4w6dlqREuoeHhnPnv01oKQRDtg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
+# BCB0+a0RhI5rBQKZ15GCEhZKaekl/tXSZ74V06sd9E7LRjANBgkqhkiG9w0BAQEF
+# AASCAgCabWTmHHHEtVGd/KH9Yj7Bq+GCrv9kwnlANHrymt6NbgIEo9wF+RT2UG4E
+# aYXYNdTG+bGXLU9U6Yr+HiUCatPH/8s70LTg4o/JpQNlDKWrq5ljOJ0O6PUT9jaF
+# J4ZAZCnBsRrTl5r523achaagwBDYLIDeJaUgezgHRIxZ+DW5IPb6dY97qpN0jYdK
+# TxMVXWcAdOmUGZ0h07PHsVT1/5kd6nC70NUf8VQbeQUwaj/jDzJvthBMZofZmWyc
+# Nl1l+4DBzcOfZK1ilCrAA/7gWbiJnocVODDDpaTz0P+Mq4vJGPFqumB/LJxQmaAb
+# xYrDLxtSbCzT0EQ+tSY5b8HIqo6SdAXvDfeork7jUkNjX4tzL5izyKGur60GQ3sX
+# yR6rxVKREvRpM7oPPfRRm3jTCOeo/rSsHqSYpr4U9rgHfGlHXvj6voHAhY2bqQ7B
+# J7VhMrNrYsAs7J3sjr1Li21kJS+gl5+qmDf1Zz09gmWB3qPoZOTau+vPTOGM+v9d
+# /CReYexh3BiZKaq36gLb5zstpUlZZZnjO5swcjei+ihKocgaPJQcdPH4X01SQ3j6
+# 8E/k7d2IsbEAFFdnMONITAdGVMpoyFn2/7S+3+yC2joo1D38pTOWNWbuIkNOQnpQ
+# Prn0E61WgapygrykhK0hSrzp5lFqijI0A6pu+0/2EfXfr0+2EA==
 # SIG # End signature block

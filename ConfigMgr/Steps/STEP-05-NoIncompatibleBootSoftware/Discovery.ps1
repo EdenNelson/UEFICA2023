@@ -15,7 +15,14 @@
     Author: Eden Nelson (https://github.com/EdenNelson)
 
 .NOTES
-    CONFIGURABLE: add entries to $Incompatible for other products in your environment.
+    CONFIGURABLE: $Incompatible is the boot-compatibility gate for the rollout. Environment
+    review (2026-06-24) reports none of the problematic categories in use (enterprise imaging,
+    OSRI/recovery media, 3rd-party backup "rescue", dual-boot Linux, 3rd-party FDE; PXE/HTTPS
+    boot remediated). This list ENFORCES that per device, so a stray exception is caught before
+    revocation. Fail-closed bias: a detected product reports non-compliant and BLOCKS the
+    rollout on that device (safe - no brick), so borderline matches are intentional. Categories
+    1-2 (boot media) and 6 (PXE infrastructure) are not per-device installed software and are
+    handled outside this CI. Add any site-specific products here.
 #>
 
 function Test-ProductInstalled {
@@ -39,11 +46,40 @@ function Test-ServicePresent {
     try { return [bool](Get-Service -Name $ServiceName -ErrorAction Stop) } catch { return $false }
 }
 
-# Extensible list of incompatible products. Test returns $true when present.
+# Boot-path-hooking products (chiefly third-party Full Disk Encryption) that Microsoft
+# documents as blocking the Secure Boot mitigations. Test returns $true when present.
 $Incompatible = @(
     @{
         Name = 'Symantec Endpoint Encryption'
         Test = { (Test-ServicePresent -ServiceName 'EEDService') -or (Test-ProductInstalled -NamePattern '*Symantec Endpoint Encryption*') }
+    }
+    @{
+        Name = 'McAfee/Trellix Drive Encryption'
+        Test = { (Test-ProductInstalled -NamePattern '*McAfee Drive Encryption*') -or (Test-ProductInstalled -NamePattern '*Trellix*Drive Encryption*') }
+    }
+    @{
+        Name = 'Sophos SafeGuard'
+        Test = { (Test-ProductInstalled -NamePattern '*SafeGuard Enterprise*') -or (Test-ProductInstalled -NamePattern '*Sophos SafeGuard*') }
+    }
+    @{
+        Name = 'Dell Encryption / Data Protection'
+        Test = { (Test-ProductInstalled -NamePattern '*Dell Encryption*') -or (Test-ProductInstalled -NamePattern '*Dell Data Protection*') }
+    }
+    @{
+        Name = 'Check Point Full Disk Encryption'
+        Test = { (Test-ProductInstalled -NamePattern '*Check Point*Full Disk Encryption*') -or (Test-ProductInstalled -NamePattern '*Check Point Endpoint Security*') }
+    }
+    @{
+        Name = 'WinMagic SecureDoc'
+        Test = { Test-ProductInstalled -NamePattern '*SecureDoc*' }
+    }
+    @{
+        Name = 'ESET Full Disk Encryption'
+        Test = { Test-ProductInstalled -NamePattern '*ESET Full Disk Encryption*' }
+    }
+    @{
+        Name = 'VeraCrypt/TrueCrypt system encryption'
+        Test = { (Test-ProductInstalled -NamePattern '*VeraCrypt*') -or (Test-ProductInstalled -NamePattern '*TrueCrypt*') }
     }
 )
 
@@ -62,8 +98,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUrT6m2N/BdQGh4kWKBkihh+lH
-# oCWgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUFlzZN7068XrRBvv/O2hxNsDT
+# 3eigghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -203,28 +239,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUG7Ho7xTP07DAnE2g
-# FKqcxs7A/UswDQYJKoZIhvcNAQEBBQAEggEAxW/Ta2wUYEuSaR1sGpeVPV6pgmbb
-# /wJiXa2lwPxCwC9BhtfU5e84hjXl9LYcfi/SLsa2DVic8Q62aNMrZN1IvF5TtB8l
-# SHDm6VGmKA3PJ2XctGWM385eCbbBrP3w3fx9kcOKtsTyrSimtqYcLstk+qoICgkw
-# +o5kQdkcGo1h+wWuyZOIjDs9pDQVmHrSS4/2qObIT0lOeFkA7H+DxCPqJ19+xX4d
-# dx9QIYg08B9/fAjn+EBN5jF+jTbN7/D/DmSfzvmTu4dKdowEG5Nq74ob+Rge1itQ
-# 9O26x9hy9+kexced32/VeGmkvzdPq1j+CGVpivqGGSo+JYhpLSgAfz2cXqGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU0RAnpd4hcWr1W5TT
+# iPn0eU+IZdYwDQYJKoZIhvcNAQEBBQAEggEABHYYFcIc93oVjgG+/Fh3rg6Ti01m
+# tkpOClrbiOIHsPC1eR5z2WOihxtwx1R7oWJX4jpreLZhktOJzYKScw1cSUU62+0F
+# 0Gcrm3z+RmAfwfyFR6VuwXExKYVUOUUnayrFXUmNrA/ISfpy6aKXVj6MmTZ2hpv7
+# pebDSK//pWbhid8Mh+YZI6+7x+3WpWvFsm45/X9NabrW3CYUnD8udzJsVMLjFdF4
+# 5V64mVGsMHe5zH7DDN7pb5rh8QeBpjDvjjRBVkyS97phcXz8oniAoGzYPwFx3mZs
+# 4TmOJyj6sKa+PaufkdCCqMh0KT+wQAAUWlrm5Uvq7qsHKsgFQBFqDsWn3qGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjMyMjU1MjZaMC8GCSqGSIb3DQEJBDEi
-# BCCPzrwsHwT0TAwacPaTCcJA9YSv3+QbQo+67sLrltLxLTANBgkqhkiG9w0BAQEF
-# AASCAgA8Y2tCxWuYZX/TEOWkHiRYj9jdlcSs/13ellAq7Xzw04+S0Ckpm24Fv4nu
-# 3KDpw2Z+kaATxs2ae98dmfeUDGMzwEDtvacZLePswZ0o/dBW+oUHx7ssTkWM3/PC
-# GFMrVYGG0EAydgWqVYYdA3qHpIvF9s62WLJg/0ZDy0bp6Dtnqsg+GcfmSM66XYyT
-# /2x3xlUJaVBe0MgagkVT1s9zl7tFK737rQU2spfXqla6VpR0svM31HgSeyXL/cdL
-# KNSbS/x3CVjnolqtyKilJNYaFw+VtcSWXHcIS/5aTFO5G9aAOEr3SMDPvPU2wRay
-# MMYzjb/Xl1bzoUQyXWmB7OOu0qCpZOeayCYcXT6/fPXwIBlIiN+N3k69kdL3hxmW
-# jEK06qFQc9E1TPs+2NYaVQpyzmkhfMa1BDFojRJ10w86ehTdHuJ6D0A9L1ols+u7
-# N24gnRKmOLKffgtNTb8ZVzDOwMGmk/iXAOskzOik5pPoX/o5Z0DHBO61Azw1bWh9
-# ODZI3kHU7XU+jo19H6WyUDg5KoEO8Re6N0CNAcgBl9ifYVjJggiNT1jlF6xrQWvO
-# ZpFQXZaVtU4OK9QoksH6zXOGR8m2J06YFsXnQ/ep3mqi09vNpa0bmfcLeXKeDSAi
-# +O1+yBUnd5f/EqAJ/xYXtyAegPGG5BTjsebxSUSOKls1mYXObQ==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
+# BCBlP/tcqjPnOmCP8GAuuLhb7P0WCv24KEWGgNAFm2+wnjANBgkqhkiG9w0BAQEF
+# AASCAgB1lqUAhGobyCkDmSmltlYEjTKL+IcT0u3PmG74yZQlAHbfAoI7hfxGhpFU
+# 8Vc6q/40fvOUv1QUJO/wBI+O+wfKkUSGUWalU9Qhs+06I5XIOscZP8frUeOjWXNo
+# nK9yXppDHYah01UZTs9CnQH+fH3/Ly+OOeUNlt71QMsDktD59yzrbuYcpSuk5eMl
+# YJDuDuV4yVsc6TVRCo6EN16mUbh/S/T48z8H6diW70xQmWj6z22vQRzI/OCZBxmh
+# bJg6HhmRkWhPXKVUIxJ0eC7am0XpSTGmxUXVxijq5B/HHWkyCQwQyCVHmv5FNn/J
+# s3t/oa3adimcytb9mWT9A4oOnYgvSuTm8kXF+q+XbiSqoihXMXmyHIKWjNAEfqud
+# Q969XbEbnjhhXKBHdpeFf4N6H8Y9gwts1V4SbubQpp0MjKnZbxxEq9WnMt2i2xOh
+# 87HLT/nEctWy33BZdRZaoxWP4rhRBiT6zo6NDGwNq3tmTLRNQtRHcbMCRSQvIhW2
+# UAfY/yGI/WaLAuxzLsvRrltxRYrli1KS686YdRZvuBIITa+T0Vg0mBoFRxCeH0Aq
+# 9FBihWtGjW6J/icMgqf1e9FqR1aG7YW6XCm08ShpQxxxewwb4LCZ5V0c0KL+r5Qv
+# OGxX35J08MQr+VzcHHGwn3QSTuTrjjWCaqeIWoDkgfqGlMn+7Q==
 # SIG # End signature block

@@ -12,9 +12,9 @@ See [PLAN.md](../PLAN.md) for the full design rationale and the authoritative KB
 
 - **No reboots in remediation.** Any step that needs a restart reports a non-compliant
   `RebootRequired: …` value instead of rebooting.
-- **The baseline never writes `AvailableUpdates`** and never drives the cert update. It is
-  verify-and-report, except the single safe, no-reboot remediation in **STEP 7** (enable the
-  servicing task).
+- **Remediation is no-reboot and gated.** Remediation is enabled only on STEP 7, 8, 14, 15,
+  and 17. STEP 8/15 stage Microsoft Secure Boot servicing through the approved tooling/registry
+  path only after prerequisite gates pass; reboot-required states are reported, never actioned.
 - **One thing per CI**, numbered `STEP n`. Each discovery script emits one line; the compliance rule
   is *value Equals `Compliant`*.
 
@@ -89,16 +89,16 @@ Install-Module PSScriptAnalyzer -Scope CurrentUser
 | 5 | No incompatible boot software | [STEP-05](Steps/STEP-05-NoIncompatibleBootSoftware/Discovery.ps1) | report-only |
 | 6 | Update readiness | [STEP-06](Steps/STEP-06-UpdateReadiness/Discovery.ps1) | report-only |
 | 7 | Secure-Boot-Update task enabled | [STEP-07](Steps/STEP-07-SecureBootUpdateTask/Discovery.ps1) | **enable/create task** |
-| 8 | AvailableUpdates driver doc | [STEP-08 Setting.md](Steps/STEP-08-AvailableUpdates/Setting.md) | report-only (doc) |
+| 8 | Cert-update enrollment (driver) | [STEP-08](Steps/STEP-08-AvailableUpdates/Discovery.ps1) | **WinCsFlags /apply (gated)** |
 | 9 | KEK 2023 updated | [STEP-09](Steps/STEP-09-KEK2023/Discovery.ps1) | report-only |
 | 10 | DB updated (Windows UEFI CA 2023) | [STEP-10](Steps/STEP-10-DB-WindowsUEFICA2023/Discovery.ps1) | report-only |
 | 11 | DB 3P (Microsoft UEFI CA 2023) | [STEP-11](Steps/STEP-11-DB-MicrosoftUEFICA2023/Discovery.ps1) | report-only |
 | 12 | Option ROM 3P (Microsoft Option ROM UEFI CA 2023) | [STEP-12](Steps/STEP-12-DB-OptionROM2023/Discovery.ps1) | report-only |
 | 13 | Servicing complete | [STEP-13](Steps/STEP-13-ServicingComplete/Discovery.ps1) | report-only |
-| 14 | BitLocker recovery key safeguarded | [STEP-14](Steps/STEP-14-BitLockerKeySafeguarded/Discovery.ps1) | report-only |
-| 15 | Revocation applied | [STEP-15](Steps/STEP-15-RevocationApplied/Discovery.ps1) | report-only |
+| 14 | BitLocker recovery key safeguarded | [STEP-14](Steps/STEP-14-BitLockerKeySafeguarded/Discovery.ps1) | **add/escrow recovery-password protector** |
+| 15 | Revocation applied | [STEP-15](Steps/STEP-15-RevocationApplied/Discovery.ps1) | **stage revocation/SVN (gated)** |
 | 16 | SVN applied | [STEP-16](Steps/STEP-16-SVNApplied/Discovery.ps1) | report-only |
-| 17 | No blocking errors or progress stalls | [STEP-17](Steps/STEP-17-NoBlockingErrors/Discovery.ps1) | report-only |
+| 17 | No blocking errors or progress stalls | [STEP-17](Steps/STEP-17-NoBlockingErrors/Discovery.ps1) | **clear HighConfidenceOptOut only** |
 | 18 | Reboot status | [STEP-18](Steps/STEP-18-RebootStatus/Discovery.ps1) | report-only |
 
 ## Compliance value glossary
@@ -121,7 +121,7 @@ non-compliant and the **string itself becomes the setting's Current Value** in t
 | `MissingKEK / KnownIssue / FirmwareError / Backoff / OptedOut` | Progress blockers (STEP 17) |
 | `NeedsReview: …` | Could not read a UEFI variable / value — investigate |
 
-## Build & import
+## Build
 
 Run on the ConfigMgr site server / console host:
 
@@ -129,15 +129,16 @@ Run on the ConfigMgr site server / console host:
 # Dry run first
 .\Build\New-UefiCa2023Baseline.ps1 -SiteCode PS1 -WhatIf
 
-# Create the 17 script CIs + baseline and export a .cab
+# Create the CIs and the three baselines directly in the site
 .\Build\New-UefiCa2023Baseline.ps1 -SiteCode PS1 -ProviderMachineName cm01.contoso.com
 ```
 
-- The builder creates each CI, attaches the Discovery (and STEP 7 Remediation) scripts via
-  `SDMPackageXML`, adds them to the baseline, and exports `Build\Export\UEFI-CA-2023-Baseline.cab`.
-- If digest injection is not possible on your site build, re-run with `-ScaffoldOnly`; the builder
-  creates the CI shells and writes `Build\Export\Console-Authoring-Steps.md` with exact per-CI
-  console steps. (STEP 8 is documented separately in its `Setting.md`.)
+- The builder creates each CI with real per-step descriptions, scopes it to Windows 10/11 client
+  platforms, attaches the Discovery script and any matching Remediation script with supported
+  ConfigurationManager cmdlets, and composes them into three baselines (main; reboot / maintenance
+  window; ship-readiness) directly in the site. No `.cab` is produced.
+- If script-setting authoring is not possible on your site build, re-run with `-ScaffoldOnly`; the builder
+  creates the CI shells and writes `Build\Console-Authoring-Steps.md` with exact per-CI console steps.
 
 ### CI authoring settings (console or builder)
 
@@ -145,12 +146,20 @@ Run on the ConfigMgr site server / console host:
 - **Run scripts in 64-bit = Yes.** The cert-reading steps (9–12, 15) also self-relaunch in 64-bit, so
   they work either way; setting 64-bit avoids the extra relaunch.
 - Compliance rule: discovered value **Equals** `Compliant`.
-- Remediation: enable **only** on STEP 7.
+- Remediation: enable **only** on STEP 7, STEP 8, STEP 14, STEP 15, and STEP 17.
+- Baseline deployment: check **Remediate noncompliant rules when supported** if the pilot should run
+  those remediation scripts. Leave **Allow remediation outside maintenance windows** aligned to your
+  maintenance-window policy.
+- Three baselines, three postures: **main** remediates with *Allow remediation outside MW = On* (it
+  never reboots); **reboot / maintenance window** remediates with *Allow remediation outside MW = Off*
+  so its coordinated restart lands only inside a window; **ship-readiness** is **report-only** (red/green
+  release gate) for the imaging/bench collection.
 
 ## Deployment order
 
 1. Deploy the baseline to a **pilot collection** first (test one device per hardware class — firmware
-   key updates are device-specific).
+   key updates are device-specific). Enable **Remediate noncompliant rules when supported** only for a
+   collection where the gated STEP 7/8/14/15/17 remediations are approved to run.
 2. Drive mitigation **#1+#2** (`AvailableUpdates = 0x5944`) from your rollout mechanism; watch
    STEPs 9, 10, 13 go compliant. Use STEP 17 to triage stuck devices.
 3. Confirm STEPs 11–12 (third-party) compliant on devices that need them **before** revocation.

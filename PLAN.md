@@ -15,24 +15,22 @@ Hard rules:
 
 - **No reboots in remediation.** If a reboot is required to finish a pending operation, the CI
   reports a clear non-compliant value (e.g. `RebootRequired: pending boot manager update`).
-- **The baseline never writes `AvailableUpdates`** and never drives the cert update itself. It is
-  verify-and-report, except the single safe, no-reboot remediation in **STEP 7** (enable the
-  servicing task).
-- Where a step is a native ConfigMgr **Registry value** setting, ship a **Markdown doc** with the
-  path/value/rule/console instructions instead of a script (see STEP 8).
+- **Remediation is no-reboot and gated.** The remediating CIs are STEP 7, 8, 14, 15, and 17.
+  They re-check prerequisite gates before acting and never initiate a reboot; reboot-required
+  states are surfaced as non-compliant Current Value strings.
 
 ## 2. Locked decisions
 
 | Decision | Value |
 |---|---|
 | Rollout end-state verified | **Full** — incl. DBX revocation of Windows Production PCA 2011 **and** SVN |
-| `AvailableUpdates` step | **Verify/report only** (documented via MD, no registry write) |
-| Active remediation | **Only STEP 7** (enable/create the `Secure-Boot-Update` task) — no reboot |
+| `AvailableUpdates` step | **Script CI**: verifies enrollment and runs gated `WinCsFlags /apply` remediation |
+| Active remediation | **STEP 7, 8, 14, 15, 17 only**; all gated, no reboot |
 | OS scope | Windows 10 22H2 + Windows 11 22H2/23H2/24H2/25H2, **client only** |
 | Third-party cert steps | **Included, conditional** (report Not-Applicable when 2011 3P CA absent) |
 | Blocker tests | Device eligibility, incompatible software, progress stalls, BitLocker safety, update readiness |
 | Reboot reporting | Descriptive non-compliant **Current Value** + explicit CI naming (no extra inventory field) |
-| Deliverables | Per-step scripts, STEP 8 MD, programmatic baseline builder + `.cab` export, README runbook |
+| Deliverables | Per-step scripts/remediations, programmatic baseline builder (writes CIs + baselines directly to the site), README runbook |
 
 ## 3. Authoritative KB5025885 facts (verified 2026-06)
 
@@ -44,8 +42,7 @@ processes it, so a point-in-time registry read is **not** a reliable completion 
 | Mitigation | `AvailableUpdates` | Effect | Success event |
 |---|---|---|---|
 | #1 + #2 | `0x5944` | Add 2023 certs to DB + KEK **and** update boot manager to 2023-signed | `1036`, `1799` |
-| #3 Revocation | `0x80` | Add `Windows Production PCA 2011` to DBX (**irreversible**) | `1037` |
-| #4 SVN | `0x200` | Apply Secure Version Number to firmware (anti-rollback; optional) | `1042` |
+| #3 + #4 Revocation + SVN | `0x280` | Add `Windows Production PCA 2011` to DBX (**irreversible**) **and** apply SVN anti-rollback (`0x280` = `0x80` revoke + `0x200` SVN) | `1037`, `1042` |
 
 **Other events:** `1795`/`1796` firmware update errors, `1800`/`1801` reboot needed, `1802` known
 issue (`KI_*`), `1803` missing OEM PK-signed KEK.
@@ -72,7 +69,7 @@ Windows Hello).
 | 6 | Update readiness | ESP free space + servicing-stack pending reboot (CBS/WU/PFRO) | disk/registry | Report-only |
 | **Phase 2 — Enablement** ||||
 | 7 | Secure-Boot-Update task enabled | task present + enabled | schtasks | **Enable/create (no reboot)** |
-| 8 | AvailableUpdates driver doc | documents staged `0x5944`→`0x80`→`0x200` | **MD doc** | Report-only |
+| 8 | Cert-update enrollment driver | verifies `UEFICA2023Status`; enrolls through gated `WinCsFlags /apply` | registry/tool | **Enroll (gated, no reboot)** |
 | **Phase 3 — Cert / outcome** (reboot-gated) ||||
 | 9 | KEK 2023 updated | `Microsoft Corporation KEK 2K CA 2023` | KEK var | Report-only |
 | 10 | DB 1P updated | `Windows UEFI CA 2023` | event 1036 | Report-only |
@@ -80,11 +77,11 @@ Windows Hello).
 | 12 | Option ROM 3P *(cond.)* | `Microsoft Option ROM UEFI CA 2023` | db var | Report-only |
 | 13 | Servicing complete | `UEFICA2023Status=Updated` + boot mgr | event 1799 | Report-only |
 | **Phase 4 — Revocation & SVN** (irreversible) ||||
-| 14 | BitLocker key safeguarded | OS-drive protection state (pre-revocation safety) | `Get-BitLockerVolume` | Report-only |
-| 15 | Revocation applied | `Windows Production PCA 2011` in DBX | event 1037 | Report-only |
+| 14 | BitLocker key safeguarded | OS-drive protection state (pre-revocation safety) | `Get-BitLockerVolume` | **Add/escrow recovery protector** |
+| 15 | Revocation applied | `Windows Production PCA 2011` in DBX | event 1037 | **Stage revocation/SVN (gated)** |
 | 16 | SVN applied | firmware anti-rollback | event 1042 | Report-only |
 | **Phase 5 — Health / exception** ||||
-| 17 | No blocking errors + progress stalls | 1795/1796/1802/1803 + `CanAttemptUpdateAfter` backoff + `HighConfidenceOptOut` | events/registry | Report-only |
+| 17 | No blocking errors + progress stalls | 1795/1796/1802/1803 + `CanAttemptUpdateAfter` backoff + `HighConfidenceOptOut` | events/registry | **Clear HighConfidenceOptOut only** |
 | 18 | Reboot status | pending → `RebootRequired` | events 1800/1801 | Never reboots |
 
 ## 5. Authoring conventions (apply to every discovery/remediation script)
@@ -118,34 +115,35 @@ ConfigMgr/
     STEP-05-NoIncompatibleBootSoftware/Discovery.ps1
     STEP-06-UpdateReadiness/Discovery.ps1
     STEP-07-SecureBootUpdateTask/{Discovery.ps1, Remediation.ps1}
-    STEP-08-AvailableUpdates/Setting.md
+    STEP-08-AvailableUpdates/{Discovery.ps1, Remediation.ps1, Setting.md}
     STEP-09-KEK2023/Discovery.ps1
     STEP-10-DB-WindowsUEFICA2023/Discovery.ps1
     STEP-11-DB-MicrosoftUEFICA2023/Discovery.ps1
     STEP-12-DB-OptionROM2023/Discovery.ps1
     STEP-13-ServicingComplete/Discovery.ps1
-    STEP-14-BitLockerKeySafeguarded/Discovery.ps1
-    STEP-15-RevocationApplied/Discovery.ps1
+    STEP-14-BitLockerKeySafeguarded/{Discovery.ps1, Remediation.ps1}
+    STEP-15-RevocationApplied/{Discovery.ps1, Remediation.ps1}
     STEP-16-SVNApplied/Discovery.ps1
-    STEP-17-NoBlockingErrors/Discovery.ps1
+    STEP-17-NoBlockingErrors/{Discovery.ps1, Remediation.ps1}
     STEP-18-RebootStatus/Discovery.ps1
   Build/
-    New-UefiCa2023Baseline.ps1               # programmatic CI + baseline creation + .cab export
-    Digests/                                  # generated DCM CI digest XML (runtime)
-    Export/                                   # generated .cab + baseline XML (runtime)
+    New-UefiCa2023Baseline.ps1               # programmatic CI + baseline creation (direct to site)
+    Console-Authoring-Steps.md                # generated hands-on authoring fallback (runtime)
+  RebootVariant/
+    CoordinatedReboot/{Discovery.ps1, Remediation.ps1}   # reboot-baseline-only CI
 ```
 
 ## 7. Packaging & creation (Phase F)
 
 `Build/New-UefiCa2023Baseline.ps1` runs on the ConfigMgr site server / admin console host and:
 
-1. Reads each `Steps/STEP-NN-*/` folder (discovery, optional remediation, optional registry setting).
-2. Creates one **Configuration Item** per step via the `ConfigurationManager` module
-   (`New-CMConfigurationItem` + script/registry compliance settings + `Equals Compliant` rule), and
-   adds them to a new **Configuration Baseline** (`New-CMBaseline`).
-3. Exports the baseline + CIs to an importable **`.cab`** (`Export-CMConfigurationItem` /
-   `Export-CMBaseline`) under `Build/Export/` for console **Import Configuration Data**.
-4. Supports `-WhatIf` for a dry run.
+1. Reads each `Steps/STEP-NN-*/` folder (discovery plus optional remediation/reference docs).
+2. Creates the script **Configuration Items** via the `ConfigurationManager` module
+   (`New-CMConfigurationItem` + `Add-CMComplianceSettingScript` with an `Equals Compliant` rule) and
+   composes them into **three Configuration Baselines** (`New-CMBaseline` / `Set-CMBaseline`), sharing
+   the CIs: main (18 CIs), reboot / maintenance-window (18 + 1 coordinated-reboot CI), and
+   ship-readiness (reuses steps 01-06 + 18). Writes **directly to the site — no `.cab` export**.
+3. Supports `-WhatIf` for a dry run.
 
 Fallback: console hand-authoring instructions are documented per step in `README.md`.
 
@@ -165,8 +163,8 @@ Before deploying mitigation #3 (revocation, `0x80`) and #4 (SVN, `0x200`):
 1. Lint every script with `PSScriptAnalyzer`.
 2. Run each `Discovery.ps1` under 64-bit elevated PowerShell on a UEFI + Secure Boot test device;
    confirm a single clean line of output and the expected token.
-3. Dry-run `New-UefiCa2023Baseline.ps1 -WhatIf` against a lab site; confirm 18 CIs + 1 baseline and a
-   clean `.cab` import via **Import Configuration Data**.
+3. Dry-run `New-UefiCa2023Baseline.ps1 -WhatIf` against a lab site; confirm the 18 step CIs + the
+   coordinated-reboot CI and the three baselines are authored directly in the site (no `.cab`).
 4. Pilot-deploy; confirm the report distinguishes `Compliant` / `RebootRequired` / `PatchRequired` /
    `Blocked` / `NotApplicable`.
 
@@ -174,7 +172,7 @@ Before deploying mitigation #3 (revocation, `0x80`) and #4 (SVN, `0x200`):
 
 - **STEP 1** minimum build/UBR per release — set to your serviced baseline (KB5025885 requires the
   July 8, 2025 monthly update or later).
-- **STEP 8** target `AvailableUpdates` staged values (`0x5944` → `0x80` → `0x200`) — confirm the
-  rollout stage your environment is enforcing.
+- **STEP 8** target `AvailableUpdates` staged values (`0x5944` → `0x280`, where `0x280` = revoke + SVN) —
+  confirm the rollout stage your environment is enforcing.
 - **STEP 5** incompatible-software list — extend beyond Symantec Endpoint Encryption as needed.
 - **STEP 6** ESP minimum free-space threshold.
