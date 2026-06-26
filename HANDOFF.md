@@ -276,3 +276,53 @@ local `.ps1` files.
 `RemediationScriptBody` against the local file, normalizing CRLF→LF.
 - A **SIG-block-only** diff ⇒ the live build predates the latest re-sign; rebuild from local to refresh.
 - A **logic** diff ⇒ the live baseline is **stale** and must be rebuilt before deploying.
+
+**RESOLVED 2026-06-26:** the builder was run **live against CTA** this session. 18 CIs updated **in place**
+(Set-CMComplianceSettingScript + Set-CMConfigurationItem — CI_IDs + per-CI compliance history preserved);
+STEP-06 detached + recreated as **CI_ID 17654705** with two settings/rules. Main baseline **17654147 = v43**,
+membership reset via Clear/Add. Live CI bodies now match the current local signed `.ps1` files.
+
+### 8.6 OPEN ITEMS (2026-06-26) — BitLocker suspend during transition, MBAM escrow target, RebootRequired ownership
+
+Cross-harness notes for the next session. Environment: clients are normally BitLocker-encrypted and managed by
+**ConfigMgr BitLocker Management (MBAM)**.
+
+**A) BitLocker left SUSPENDED/paused during the CA-2023 transition (NEW — observed by Eden).**
+- *Why it happens:* a Secure Boot DB/DBX change alters the TPM **PCR[7]** measurement, which can invalidate the
+  TPM key protector and throw the device into recovery at next boot. The Secure-Boot-Update servicing (and/or
+  admins) **suspend BitLocker** for the finalize reboot to avoid a recovery prompt; on some devices it stays
+  suspended → the box is left **unprotected**.
+- *Current gap:* both STEP-14 scripts treat `ProtectionStatus = 'Off'` as "not protected → Compliant / No action".
+  That bucket **includes a suspended-but-still-encrypted volume**, so a paused device reads **GREEN** and is
+  skipped (not re-protected, not re-escrowed). Must distinguish *suspended* from *decrypted*.
+- *Proposed test:* non-compliant when the OS volume is **encrypted but protection is Off/suspended**. Detect with
+  `Get-BitLockerVolume` (`VolumeStatus` = FullyEncrypted/EncryptionInProgress **and** `ProtectionStatus` = Off),
+  and the suspend count via `(Get-CimInstance -Namespace root\cimv2\security\MicrosoftVolumeEncryption -Class
+  Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'").GetSuspendCount()` (or `manage-bde -status`).
+  Implement as its own setting/rule (use the STEP-06 two-setting pattern so the failing rule names the cause) or a
+  new CI — single-finding per rule, per invariant #3a.
+- *Proposed remediation:* `Resume-BitLocker -MountPoint $env:SystemDrive`. **CAUTION — do NOT auto-resume blindly:**
+  if a Secure Boot servicing **finalize reboot is still pending** (the same fresh-1800/1801 signal STEP-13/15/16/18
+  use), resuming now re-seals to the CURRENT PCR[7]; the pending firmware change then alters PCR[7] on reboot →
+  **recovery prompt across the fleet**. So gate the resume on "no finalize reboot pending," or intentionally allow
+  the device to stay suspended for exactly one finalize reboot. Never trigger a mass recovery event.
+- *Gating — IMPORTANT (Eden 2026-06-26, invariant 2a):* re-enabling protection is a **safe protective prerequisite**
+  like STEP-07 (task) and STEP-14 (escrow) — it must **NOT** be gated behind the rollout prerequisite chain. If it
+  were, a device with protection off but any *other* step non-compliant would have the resume **blocked** and be
+  **left unprotected**. So it runs **ungated by the chain**, guarded ONLY by its own safety condition (no finalize
+  reboot pending, per the CAUTION above). Mirrors how STEP-14 escrow is intentionally not chain-gated.
+
+**B) AD/Entra escrow is fine to KEEP — but the key must ALSO be in MBAM, especially if it ROTATED (Eden 2026-06-26).**
+- STEP-14 Remediation escrows with `Backup-BitLockerKeyProtector` (AD DS) + `BackupToAAD-BitLockerKeyProtector`
+  (Entra ID). AD escrow is **acceptable and stays.** The gap: it does **not** ensure the key is in the **ConfigMgr
+  BitLocker Management (MBAM) recovery database**, the environment's store of record.
+- *Why it matters:* the recovery password can **rotate during the transition** — STEP-14 adds a fresh
+  RecoveryPassword protector when none exists; a post-recovery rotation; or MBAM policy rotation. Whenever the key
+  changes, **MBAM must hold the CURRENT key** — a stale MBAM record is useless if the device goes to recovery.
+- *To do:* STEP-14 (and the protection-resume remediation in A) must **verify/force the current key into MBAM** after
+  any add/rotate, in addition to AD. Confirm the supported MBAM read/escrow mechanism (the CM BitLocker management
+  client agent escrows on policy) — do **not** assume cmdlet names. STEP-14 Discovery already notes escrow is
+  server-side; the new MBAM check would make "current key is in MBAM" a real prerequisite for STEP-15.
+
+**C) Cross-CI `RebootRequired` double-noise (deferred decision).** STEP-13/15/16 each emit `RebootRequired` while
+STEP-18 owns "reboot pending." Left as-is intentionally; decide whether STEP-18 should be the sole owner.
