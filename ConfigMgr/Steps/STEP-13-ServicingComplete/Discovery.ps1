@@ -5,17 +5,15 @@
 .DESCRIPTION
     Confirms the DB + boot manager mitigation (#1 + #2) is fully applied:
     HKLM\...\SecureBoot\Servicing\UEFICA2023Status = 'Updated' (boot manager update is
-    corroborated by success event 1799). When not yet complete, distinguishes a
-    reboot-pending state from in-progress or not-started. A reboot only counts as pending
-    when the newest 1800/1801 event is AFTER the last boot, so a historical (already
-    satisfied) event does not produce a false RebootRequired.
+    corroborated by success event 1799). When not yet complete, distinguishes in-progress
+    (status set) from not-started (status absent). Whether a finalizing reboot is pending is
+    STEP 18's finding (sole reboot owner), not duplicated here.
 
-    Registry + event based, so no 64-bit relaunch is required.
+    Registry based, so no 64-bit relaunch is required.
 
     Emits ONE line; rule = value Equals 'Compliant'.
       Compliant            -> UEFICA2023Status = Updated (or Secure Boot off, STEP 3 owns)
-      RebootRequired: ...  -> applied but a reboot is needed to finish (events 1800/1801)
-      Pending: ...         -> servicing in progress
+      Pending: ...         -> servicing in progress (status set but not yet Updated)
       NotStarted: ...      -> status not set yet
     Report-only (never reboots).
 
@@ -27,20 +25,6 @@ function Get-RegValue {
     try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
 }
 
-function Test-RebootPending {
-    # Events 1800/1801 signal a pending Secure Boot servicing reboot. To avoid false
-    # positives from historical events, the reboot only counts as PENDING when the most
-    # recent 1800/1801 occurred AFTER the last boot (not yet satisfied by a restart).
-    $lastBoot = $null
-    try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
-    $ev = $null
-    try {
-        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) |
-            Sort-Object TimeCreated -Descending | Select-Object -First 1
-    } catch { $null = $_ }
-    return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
-}
-
 $sb = Get-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled'
 if ($null -eq $sb -or [int]$sb -ne 1) {
     Write-Output 'Compliant'
@@ -49,10 +33,10 @@ if ($null -eq $sb -or [int]$sb -ne 1) {
 
 $status = [string](Get-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing' -Name 'UEFICA2023Status')
 
+# This CI answers ONE question: is DB/boot-manager servicing complete (UEFICA2023Status=Updated)?
+# Whether a finalizing reboot is pending is STEP 18's finding (sole reboot owner) - not duplicated here.
 if ($status -eq 'Updated') {
     $result = 'Compliant'
-} elseif (Test-RebootPending) {
-    $result = 'RebootRequired: reboot needed to complete DB/boot manager servicing'
 } elseif (-not [string]::IsNullOrWhiteSpace($status)) {
     $result = "Pending: UEFICA2023Status=$status"
 } else {
@@ -64,8 +48,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUXbxHZaMkUL120L25sHs9RHMU
-# SO6gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUDSbW8xbEreeW8jTN7lLCzXuu
+# FnOgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -205,28 +189,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUeaZlG00lw5uxSEsr
-# gwsqk19ByjswDQYJKoZIhvcNAQEBBQAEggEA2Q6jPVcS9QUBQQ5/6ZlbiY70Kscr
-# GUXqLoGV+rivHS0uxNQLlVroSJyUqwtaE2Zq5RjCy3tgOwt+fnhl0diBVvlWGDgr
-# LlfB3C6CYNMeOpAJyE+hz3YX9E5yzmNyYq5m2v4TNRWw9s8oavNpdQtMGZimuBHB
-# 77tFjBsgFq4aOpItstRYxM9KExXnQfPnFT+RruLUXMnWjs5qg9a7TVZdabO68s64
-# H1dj/bi9HOXm0Y15k5LVGO2KRK13/QhpArTaApYa3JHIC4vYq+Om5O+4ETQAf449
-# 47k9LidiWJJ5cHo/nG/Iq9NxmCHHXBNVbOzTdyBShaVncO0adkPIXW/2+aGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUe9CiGTjUKUngdXR1
+# 5BK49bC1JIkwDQYJKoZIhvcNAQEBBQAEggEAO4kgZ6+DR46RJMrn6tCvMssnvQCO
+# 6UXpe/0FFdb+tYKIEN06SYtPkMiGaoCwVlLdwHl1V8nX+kAdCIW/0SRkZpVjL5j2
+# SEnpZhcpAu0YRRbmzXOJ12p973zrIvxuOJ5ZPa5lZu0YrhhbTjqwP6lKbm/0KtbY
+# niSuPyE8OHHdkAhw17QubIVzgPkOhyubAXB9p7xyafwDkQbcDUxXHxYNWFYfr6+t
+# 0GlLKnNF557tJzr0Weq4jDgVdRmx2upJsAINzNUbxXQebHjLFPcZKkaZy4/tnIqJ
+# c+06DRdXPEU0ILhnrP3tNwp+FgaZgeACW0HWoqcfJRQfksRsAsWnP4gVdqGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDBaMC8GCSqGSIb3DQEJBDEi
-# BCBeuSARtQ+JfLDIQd58f2R2O6vW/6EyfZJqv8nvgcnydjANBgkqhkiG9w0BAQEF
-# AASCAgAPlYS/rMc5p906B7dY9txcMTCSOWVZnQ1nfvopW1BpfTKgSlaxm8eGq+wv
-# 2KRHgV7u/UqU/tzpyI5qg7curXz9LL4okrMvLHMk3Stxex3crpbLDmJOvGZQgAUH
-# LHMb/rcanWK1gFTQ2tminf6VYr2fuCldVXv9Z2/8Li8tBAHY364pOwV4Bj9mzNno
-# Ygn8GLYlqGV6+RTnfIaolDZiiQcMWIBLwMld6umKHh4ks+aTDOBxhR8LRg9OOs6a
-# Q9OQqpWYTklKRm+UkPHVMdEdqs6ij5Q8SFXuoV6zsCuvudAitrirLnon+770ZHDo
-# D5m1IscKZnhAP5392uUthQcrIVAzAp8QY11Mzl4UWjdeoU3F9Hx6967Y9L7yVL/p
-# 8cQV52F7dHIdOBsitxY3PCOH1PhhWYuaaHHgLqbY9EMeFwkJ+1pcxX4gyTJl5oHp
-# CpIuUFphYUSQaIqLCz9ZiJfTntyc3H2SejhBdJeOZn9pdOMPKYjxHerLSr8SA6M6
-# AgW4cBwaC0OHPi68Speh1hbyJr/4BmtR+cvB/J3YL8Rn2dDaJoE23sZ1QfHcjQ2W
-# //MOblMGLo8RP0/SCUL1v79NoZhCpZo8ZhqAgHLFrxHptLAyAnkQ8G6PIrmDjIhz
-# 4cOa0i8sxvESlbuID9xPKbZN1HjVWkNFxh15S5xEcJIML8nlYw==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MzAxNjIwMDhaMC8GCSqGSIb3DQEJBDEi
+# BCCkuhx3y28fp6Iu1y0YggVxnjB/07dWfStVzgEGvuM6azANBgkqhkiG9w0BAQEF
+# AASCAgC/dxWOnV162n8KxdwvsUzQfVoOM4jbNM32rILh7Pmv+5vxsNYmtCfOi6gi
+# XQdBvE/JaCGYYR0lZo+yEq0QH1QDodvGb1DMiSQRETXzmuJJcrKeL6BuR4CyM0wN
+# 19bpA98Ipp5+4LxFiivB3kkRE94OZKY5JUtBtur5rY/GpCWQPHIlcvXxsbakuMgd
+# 3wi6T+4W0oxSuaQ16fXkWx43YHs294C5srj1xUazVW+ZzqKPR+8y/Bb8A10O54XM
+# bJt9yz6EJm1QJuoKpvMK1lwUvRXBYFvKTSq7mY7zLMGKEvPUdmXVdL2Mo3JPk2xN
+# ZRLOM3c6o0Vwd86TpUqYYsSWLbKH73/ChCTHIl8ww5baLyf0uyGmqUWatpa3WZSs
+# a2JygEE70OTbHUCTnPxrxMo/nU9MZm6GGNr9Fs0Rdeh+4cRu1ynErtb1rIIcmMdb
+# y5xY9HB44xH4tu5DAHNU5MvknQq7NQpPbRiAJcazbaLxRGi4sh9C25bIn2UL/iee
+# 8PUWpfFBl0KcEqwkHCBFarPgH6emzg30maiFqje7MVj7LEBMPIqIdah+e3EMOprL
+# Oa4oGy7Yv2SXGgUBZAN2wDWsy+T4+pPEY/y8Iy6HAeUxV4+5jU0UJVMag7ARk2Sp
+# U1cHi39ybQ/ryNz8qN7CJk+WImlKUJZIhthaf9Cn+9pYW2QdOQ==
 # SIG # End signature block

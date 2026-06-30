@@ -32,7 +32,15 @@ $logic = {
         try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
     }
 
+    $SB_ROOT      = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot'
+    $AU_CERT_BITS = 0x1844   # KEK | WinUEFICA2023 | OptionROM | MSUEFICA2023
+    $AU_BOOTMGR   = 0x100    # 2023 boot manager staged -> ESP (finalizes only on reboot)
+
+    # Finalize-reboot pending = a stage the Secure-Boot-Update task has ALREADY processed is waiting
+    # on a restart. TASK-COMPLETION-GATED and identical to Discovery.ps1: never true for a freshly
+    # seeded 0x5944/0x280 before the task has run, so the remediation never requests a premature reboot.
     function Test-RebootPending {
+        # (1) fresh reboot-required event: 1800/1801 newer than the last boot.
         $lastBoot = $null
         try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
         $ev = $null
@@ -40,7 +48,12 @@ $logic = {
             $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) |
                 Sort-Object TimeCreated -Descending | Select-Object -First 1
         } catch { $null = $_ }
-        return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
+        if ($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot)) { return $true }
+        # (2) boot manager staged after certs applied in-place (AvailableUpdates = 0x4100).
+        $au = Get-RegValue $SB_ROOT 'AvailableUpdates'
+        if ($null -eq $au) { return $false }
+        $au = [int]$au
+        return ((($au -band $AU_CERT_BITS) -eq 0) -and (($au -band $AU_BOOTMGR) -ne 0))
     }
 
     # Fail-closed: returns $true if a CM deployment is active OR its state can't be confirmed idle.
@@ -105,8 +118,8 @@ if (-not [Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSyste
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUKmW3WZr8aIXnybIJ5aNCkxWm
-# HT+gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUKyyxgua0/aICehb1nEiAGqBL
+# /xigghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -246,28 +259,28 @@ if (-not [Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSyste
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU/MRDNe0JZ/QUWgUX
-# KpU50SY8v6owDQYJKoZIhvcNAQEBBQAEggEAXD0NDNiycM017nI/N6DGDG7rW7/r
-# 97Vhg2JwcjcHyErs2d/5PKxH4+wLFDGeYQOlgdjheM7dvlHS4vuHY4FuD6aOaBmX
-# V5clBM/LTlTnNqLwxCKgEYba573X3wv0VLxkPdkwcaenU97azwoW83R42DcUJ0e9
-# UwIzYY6Q7no+e5C+dB2vbj7Y14HmcRWa5Ykt1HuPVB6SoWA2RcWqK/IBBSC4jK8K
-# X93K0GJB+q3qQduovceVi5rRNxy4rcQFfQ+itZ1Ytzi9Yvcx0iqCyZsa5Lc+zH1e
-# uqiRxdkywpFA9dWzURhunwv+kGnve+hoo0pRRGzWCxMmCptNZ+B0uCJpHaGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUJB08cwt46EXlgVXX
+# GOVT2pMoKvQwDQYJKoZIhvcNAQEBBQAEggEAzDcZ1UyOohr3WvIWmI6mZp2Hg2Sj
+# HT++wHMfL9Q1/ZT0yO0rHJQXFlsSKigWRtwXo5PdEE4JaKtwbekgqSdE+Q15jrU1
+# XBMS3+nCf4vPTtU9qGJrwUuprGo/Yk2OP6kxXR+C7/UT/37uaTA58KFls+kt+Ehx
+# nzxHudXafaVJYO8Wvz/f47mZaFW/sRvU02ikaCaUM9ZDIiUCY9CC3V9Sz09DPwsx
+# R1ZcFO6/++2RoEHMUKttYZGuMAVcjEdL5ifAIB4ih0ma8+gHjRmnXnX8m5vwDTk0
+# oFlG7OBx3jypY32mlynaOweJmuqYw8PS0C0lJtTxcwooh3xd+qcQJnWBd6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
-# BCDuwfJpjAJmisL0RVJx4iIzxsrEZ+ruTIT6GiSP62HQlDANBgkqhkiG9w0BAQEF
-# AASCAgBJyQn29WrvuidJki7vler0uIxrtPmrGFISZuCQ9JE+Qr2zmuo1I6EEXg3d
-# 5GSeVLPQW/a6ofGBzVX+mPAtevuviTpbeX/dqiwHYh4Jqm3DzverIULRs1sy5RsF
-# 3keBszvc+XK5PhsWNk+yrBlBz0CETdzeu891IlPr1ArG8MkSyMTSqjeAKIgE2SA9
-# /sISi3Sbc+GU3eutA9TC0hRByiFyhNqpEHgMcTxd1n6PC1rYD0qC24Q9+vXhnjCm
-# DtTw/y7ZeTJWzMz7MhNtiyFbueO1vQfdwI3Yrfs438lYAlcTW69Xkt/cDWpv/4sL
-# XJ6ILU0SnH2OegOoJYSQEr8UPMLjIQAes0vkG//vkT+XRmS8Tgz+ihUjOvq1LBP1
-# hmbBDQSQNdZhPB0oIN03SRAFm0MdElCoK52a3fXGk0GVSQRuOxyWFtVxeNp6tMtW
-# 9vtQYoT0EJf0N0ZJaV8NG14DONLOatwnDBF26Gdmb7W40Q7k+V0cEX5IHDv4Q9PH
-# JLs2jW+J0S0dmbSmgjeVaoRo/McmMdMD8l20toovYBZRG9swUPtdT30fGCLq5MJB
-# djXvs5xulaGhwNHTSl1vmrmmI3EVVokw02q8KQx6Y4BUSm0EiwCXlSkj8ANB3cEr
-# wcqWjKoUs2EeQUM/HnuvB2eIJDWMzM16Tv4qjd8Hi6LG6nQwHg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MzAxNjA0MjZaMC8GCSqGSIb3DQEJBDEi
+# BCBwHiWaJkRzl9CnYHdnAjIU/lc5oqofz6+PY2LRkujzhjANBgkqhkiG9w0BAQEF
+# AASCAgBs9YuLrnbm4Ll6bh+eFNvSZnWX690+PYARN0leHlcdRtfY8GCHi5+EZPCr
+# 7saknzQU/VtTG86/SHBCEoDsKmR4HARt8qfbDd0zDWqTJ8E1llLQuZNeGrsSl4M9
+# 5Po9AlZ7kSlXEB829lhTSsz8xlGhvqVTo9sS268fLu3lLvPn5KnH8j8fVKmViizk
+# MNbVrLIpACqtRs/3W6eQQ7w2r79s0wG0ABU/sW5kUp2LXFKDu7m0LfFUT4q1F9Bu
+# K3D2PAYIFRhy6d4607tK/prLIn9R2pG5k5DKh5b1d1jh83UDr4KxnGXl5quYxxo2
+# efiteI2fNqPYsSN5e/HO1zvcZjmK9Utf7kAgC/P1W1C2rnogA/A1oTC2iLSAxjFq
+# CRfgMvJTh0vBsR8QRiIP1iq6BjNIrOrl2Zxb/5PoKPEnc8JSuzb90Jau2Kqouf9U
+# pRyE4PK5m0LZptJOW9/Tylj7zD/AOYAbvxayxO9UaYXOTA+zJZrA4+lZ9Ms3ud+D
+# TluNT1wPMmhSR8R4zWm2NY0rR7RU4+iWYoyy3HPQo7ROyIlY+8u4AsQ+fiSM50+V
+# Y0j3RTmNE9gWUQeYVkehqarkpw2heaUSPzQTHWPQ1l+HsX2aTfCEXU9X1OQIkFoa
+# 58bPIcQCpNrsShQ69+i9roFfU/R3ktteqe8T7DseyimfiOwWkQ==
 # SIG # End signature block

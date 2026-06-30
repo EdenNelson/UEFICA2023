@@ -3,11 +3,16 @@
     Reboot variant: coordinated-reboot CI - discovery (finalize-staged only).
 
 .DESCRIPTION
-    Non-compliant ONLY when a Secure Boot servicing reboot is pending to FINALIZE a staged
-    UEFI CA 2023 rollout stage, i.e. BOTH:
+    Non-compliant ONLY when a Secure Boot servicing reboot is pending to FINALIZE a stage the
+    Secure-Boot-Update task has ALREADY processed, i.e. BOTH:
       (a) the rollout has begun  -> Servicing\UEFICA2023Status is present, AND
-      (b) a reboot is pending    -> newest System event 1800/1801 is newer than LastBootUpTime
-                                    (the same freshness guard STEP 18 uses).
+      (b) a reboot is pending    -> a fresh reboot-required event (1800/1801 newer than
+                                    LastBootUpTime, the STEP 18 freshness guard), OR AvailableUpdates
+                                    shows the boot manager staged after the certs applied in-place
+                                    (=0x4100). BOTH are TASK-COMPLETION-GATED: a freshly seeded
+                                    0x5944/0x280 (the task has not run yet) never triggers a reboot,
+                                    so we never request a restart before Microsoft's task is done.
+                                    The registry signal also catches an aged-out 1800 event.
 
     Keys on 1800/1801 (Secure Boot servicing reboot events) ONLY - never the unrelated OS
     pending-reboot (CBS / Windows Update / PendingFileRenameOperations); that is STEP 06 and
@@ -32,9 +37,15 @@ function Get-RegValue {
     try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
 }
 
-function Test-RebootPending {
-    # 1800/1801 count as a pending reboot only when the newest such event is AFTER the last
-    # boot; a historical event already satisfied by a restart is not pending.
+$SB_ROOT      = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot'
+$SB_SERVICING = "$SB_ROOT\Servicing"
+$AU_CERT_BITS = 0x1844   # KEK 0x4 | WinUEFICA2023 0x40 | OptionROM 0x800 | MSUEFICA2023 0x1000
+$AU_BOOTMGR   = 0x100    # 2023 boot manager staged -> ESP (finalizes only on reboot)
+
+function Test-RebootEventFresh {
+    # 1800 "a reboot is required..." / 1801 "...not yet applied to firmware" count only when the
+    # newest such event is AFTER the last boot - a historical event already satisfied by a restart
+    # is not pending. Authoritative "the task has done its pass and is waiting on a restart" signal.
     $lastBoot = $null
     try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
     $ev = $null
@@ -45,13 +56,25 @@ function Test-RebootPending {
     return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
 }
 
-$status = [string](Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing' 'UEFICA2023Status')
+function Test-BootManagerStaged {
+    # AvailableUpdates with the cert/KEK bits cleared (applied in-place) but the boot-manager bit
+    # still set (= classic 0x4100): the task has done its pass and STAGED the 2023 boot manager,
+    # which finalizes only on a restart. TASK-COMPLETION-GATED - a freshly seeded 0x5944 still has
+    # the cert bits set, so this stays FALSE and never requests a reboot before the task has run.
+    # Catches the case where the 1800 event has aged out of the System log.
+    $au = Get-RegValue $SB_ROOT 'AvailableUpdates'
+    if ($null -eq $au) { return $false }
+    $au = [int]$au
+    return ((($au -band $AU_CERT_BITS) -eq 0) -and (($au -band $AU_BOOTMGR) -ne 0))
+}
+
+$status = [string](Get-RegValue $SB_SERVICING 'UEFICA2023Status')
 if ([string]::IsNullOrWhiteSpace($status)) {
     Write-Output 'Compliant'   # rollout not started -> nothing staged to finalize
     return
 }
 
-if (Test-RebootPending) {
+if ((Test-RebootEventFresh) -or (Test-BootManagerStaged)) {
     Write-Output 'RebootPending: Secure Boot servicing reboot needed to finalize a staged stage'
 } else {
     Write-Output 'Compliant'
@@ -60,8 +83,8 @@ if (Test-RebootPending) {
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUn2bZxQRHU+i2boV2fx0uOAuq
-# UO+gghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUATR41O1uSyJZDrV7HgjMbAmz
+# hDGgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -201,28 +224,28 @@ if (Test-RebootPending) {
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQURUZZFlU9FUjrfGD+
-# j+hNvjyUEPswDQYJKoZIhvcNAQEBBQAEggEAmvtUt+pp+Jf+kgHvX7kmwvjsI4qX
-# d/ljgec6ZkC+QgomxKyn15vCUnS7riDF/7H8Mk3+zDFz0qbMISkMJQdlbuNZsk1H
-# RIr24I7YtZcND6zpB78PZp8Js8qErSz2Mg3SWtTY8cA/Jv6bXqI8E7YKVYWKyKpY
-# TayqcGT+0O6dp6yh8UxAIXWPXbgqaXZWQC3m0UGaJkDP/8Ixc9L9ysQLSxmjM9Bd
-# L7AbiFHnKyoRgWRnBCbHtBk97BrVdMApeVlSWojIw0lKdFcIbCNgiKIskb9TcTJn
-# 0bp57vCN1w553ysZcwXdndIz1ui33h7fWllOkrrGgTrbaEs598dxf1LA6qGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUFP/r8ihBZGwYJvpG
+# goN7ZnbqIhUwDQYJKoZIhvcNAQEBBQAEggEAOQ6fnxrglahP0AxN1aY4FXq3ITZK
+# gFkqrx7iVuZI+4ZxEgMfS5uFIcxB9xIl24IhiJ4z+nEqfPDOta831xsR5iX7lyjX
+# bAIJyiTuF2ZnIj1wr4M3zVkrYOeuqKjwTPcJkD6Y8hRN+iNHWgGR+fGd+vlqh5hb
+# 3Sb4d7D4UDLTdxaxSyqRUhiug1TdfPsPjyod0fh7AC6xwHfxCrqU586zWxclzNdA
+# HxRAlAqnCZjvI7C6pFv6c0kcQWKkwMGpOCEr+XL0bKQQJ3LscLTK6inDzWnAvWMw
+# O/3xzEBi/ZlcBqkFm2XscfeYHd3O1QmudLth+cEJ8xXwsYdqsXdmo4+MJ6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
-# BCA+HZZNnIQO76gT4voRqd4qld3n0EbiMjeVT6cjzn4mGTANBgkqhkiG9w0BAQEF
-# AASCAgCc+LAZ8sZhpPm2vwqsuNltuXoED9LvlgSw1JViVpvk2AKOaw6GqpB7wTrL
-# BNozkZt/EfKHk+V2d4CySOUS0Ct9Cvr6l+a20XA7tguEZMu2bHs0ySbXrJ9/zgvY
-# 9m2RWtdy+syTferox4u+CCrCeAtLh83ivth0npALmDGuQ1IAY8wxS8IbrO1ZgH8a
-# KMw4RX/e918MmBtkB3o1vF86fO1YMYH4wj67S1dD/Tovbid07uaAo13qszz7lQO+
-# pepzywzGc+DpbeAESMtiBSg2+949eXKM3LXFWS1IIUKNkeQwGtmhQC4HtlGNUG15
-# UxIAdjc186Wi2Q37jJ3aXbxZvMuL38lA8oYNgRQ47bkrkQdsXAcYz/AEs9d9u6sV
-# 7R+JaVG6eS9oATu8OglpMA5e2M+zbmkCGjWM7VeNQX4n68eRu/QheLfhdPJI/ZIU
-# 3LhH3Rue5TY9YdJOtLc8aZacLqzbRQOrOzAuI0gLb4GYyI6d3PJ4AKyZOK9+di9j
-# +AYC9QdkUzeuABbA3hKGyn3I0c1zf6700s1O9ybnBPBu4gbSKOtfK1VKnbXF7z8x
-# 4t+dM+qMIu4Xjakpkosbu6RQqgIeAeRotEoavKERvZNJw7ZxOJHOMKVlYW7UKAcO
-# x3uYkeJPOR4UCf0KXdnTCTf71qhTWy9XIt1TaPUWIOnWfnhYUg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MzAxNjA0MjZaMC8GCSqGSIb3DQEJBDEi
+# BCBFALAec2ePGWIREziKrBK8Kr8XrN1dFtYDjrv7be95eTANBgkqhkiG9w0BAQEF
+# AASCAgAoFQrFuzQKVgU7d3QIcdz4kUaSOr5i3+TyAtD7m8qebyvodFZGc9gp6rsI
+# i2phD+s23xOvRMyRnWgqQ3gvEVT/+/ear0xzIhthcgjgd75Qo6No2CyTQorBy5tE
+# A1Mz7TShx2INd3SF4jj4aRXLTzES797SVa8zTF7+a2nSMCB+iQMze15CQ9eYoeBP
+# orWT5xjTCpDbqCY/VFc+lwRW6RoIGl0sWmK2uiMB05R9d6ZSnclVp330gCmod+Tl
+# v+if9c5LOQA1Jds+iE0NVkbO4Xp1ocLtsu7rcMB+bVwwa4m3K1eNgdh6WPP33KgY
+# gZXolGgc/U8NMOE0hMrG35+yJg6zM9CbWNOt3KSFuso2lMSrMPSWh0X4FrWrIISf
+# ds10V8WqypwObFokS5Ac+EW0ccX6ExdKDoOKpUbAP6Rhs6VCBnWwUfoVk4z1Ou8X
+# ElF+uaeUX0AzXnf/OBaamx9pg+gqYRxOnWugyw7tw1Gl1fZHDuT/6R8PZfM8WeOV
+# lJLfSJ2xAR1D4UTRSLZNBcM0QLupU0/Z5CjPeUw3CUgJpWLF3Sn3LWFrDGZOjx1M
+# za6WfuNzzVlrcWsRE7KdJ0L4CklMqyrfcM7VObhFPU69xuwxghHKqk2e/GSuGInw
+# XhbapFZb3ofn1w1tgLD+NCipqJGE7OprgDbuPhZd4LhjW2G1oA==
 # SIG # End signature block

@@ -114,6 +114,15 @@ $script:SB_STATE      = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State
 $script:SB_SERVICING  = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing'
 $script:SB_DEVICEATTR = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'
 
+# AvailableUpdates bitmask groups (KB5025885 / MS "Secure Boot troubleshooting guide" worked
+# progression 0x5944 -> 0x5904 -> 0x5104 -> 0x4104 -> 0x4100 -> 0x4000). The Secure-Boot-Update
+# task clears each operation's bit as it applies it; 0x4000 is a NON-clearing "completed"
+# sentinel (never outstanding work). The cert/KEK adds apply in-place with no reboot; only the
+# boot-manager (0x100) and the revoke/SVN stage finalize on a restart.
+$script:SB_AU_DONE_SENTINEL = 0x4000   # "completed" modifier; never counts as pending work
+$script:SB_AU_CERT_BITS     = 0x1844   # KEK 0x4 | WinUEFICA2023 0x40 | OptionROM 0x800 | MSUEFICA2023 0x1000
+$script:SB_AU_BOOTMGR_BIT   = 0x100    # 2023-signed boot manager -> ESP (finalizes only on reboot)
+
 # ---------------------------------------------------------------------------
 # Shared state probes (used by the self-handled Not-Applicable convention)
 # ---------------------------------------------------------------------------
@@ -187,6 +196,68 @@ function Test-EventPresent {
 }
 
 # ---------------------------------------------------------------------------
+# Servicing-stage reboot readiness (canonical; inlined into STEP-18 and the
+# reboot-variant CoordinatedReboot CI)
+# ---------------------------------------------------------------------------
+function Test-SecureBootServicingStarted {
+    <#
+        True when the UEFI CA 2023 rollout has begun on this device (the servicing
+        status value exists). Precondition for the finalize-reboot probe: nothing is
+        staged to finalize until the rollout has started.
+    #>
+    return -not [string]::IsNullOrWhiteSpace([string](Get-RegValue -Path $script:SB_SERVICING -Name 'UEFICA2023Status'))
+}
+
+function Test-SecureBootRebootEventFresh {
+    <#
+        True when the Secure-Boot-Update task has logged a reboot-required event
+        (1800 "a reboot is required before installing the Secure Boot update" /
+        1801 "certificates updated but not yet applied to firmware") AFTER the last
+        boot. This is the AUTHORITATIVE "the task has done its pass and is waiting on
+        a restart" signal - a historical event already satisfied by a restart does
+        NOT count (the STEP-18 freshness guard).
+    #>
+    $lastBoot = $null
+    try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
+    $ev = $null
+    try {
+        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) |
+            Sort-Object TimeCreated -Descending | Select-Object -First 1
+    } catch { $null = $_ }
+    return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
+}
+
+function Test-SecureBootBootManagerStaged {
+    <#
+        True when AvailableUpdates shows the Secure-Boot-Update task has applied the
+        cert/KEK additions IN-PLACE (those bits cleared) and STAGED the 2023-signed
+        boot manager, which only finalizes on a restart (the classic
+        AvailableUpdates = 0x4100). TASK-COMPLETION-GATED: a freshly seeded 0x5944
+        still has the cert bits set, so this stays FALSE until the task has done its
+        pass - it never asks for a reboot prematurely. Catches the finalize case
+        where the 1800 event has aged out of the System log.
+    #>
+    $au = Get-RegValue -Path $script:SB_ROOT -Name 'AvailableUpdates'
+    if ($null -eq $au) { return $false }
+    $au = [int]$au
+    return ((($au -band $script:SB_AU_CERT_BITS) -eq 0) -and (($au -band $script:SB_AU_BOOTMGR_BIT) -ne 0))
+}
+
+function Test-SecureBootFinalizeRebootPending {
+    <#
+        Canonical predicate: a Secure Boot servicing reboot is pending to FINALIZE a
+        stage the Secure-Boot-Update task has ALREADY processed. TRUE only when the
+        rollout has started AND (the task logged a fresh reboot-required event OR the
+        boot manager is staged after the certs applied). NEVER true before the task
+        has done its pass, so it honors "don't request a reboot until the Microsoft
+        task is done." Build-agnostic (registry + event log only; no Get-SecureBootSVN),
+        read-only, safe from a 32-bit host.
+    #>
+    if (-not (Test-SecureBootServicingStarted)) { return $false }
+    return ((Test-SecureBootRebootEventFresh) -or (Test-SecureBootBootManagerStaged))
+}
+
+# ---------------------------------------------------------------------------
 # Prerequisite gate (canonical source for the remediation drivers)
 # ---------------------------------------------------------------------------
 function Get-RolloutGateBlock {
@@ -218,7 +289,8 @@ function Get-RolloutGateBlock {
     if ("$env:PROCESSOR_ARCHITECTURE" -match 'ARM') {
         if ([int](Get-RegValue -Path $script:SB_ROOT -Name 'SkipDeviceCheck') -ne 1) { return 'STEP4: Arm64 firmware issue' }
     } elseif (-not [Environment]::Is64BitOperatingSystem) { return 'STEP4: 32-bit OS unsupported' }
-    # (STEP 5 incompatible-software list, STEP 6 readiness, STEP 7 task, STEP 14 BitLocker,
+    # (STEP 5 incompatible-software list, STEP 6 readiness, STEP 7 task, STEP 14 BitLocker recovery
+    #  key, STEP 20 current key escrowed to the CM recovery service / MBAM (CCM\BLM\Escrowed ledger),
     #  and -ThroughRevocation cert checks 9-13 are inlined in the CI scripts; see those for the
     #  authoritative product list, ESP threshold, and cert friendly names.)
     if ($ThroughRevocation) {
@@ -237,13 +309,14 @@ function Get-RolloutGateBlock {
 
 Export-ModuleMember -Function Write-ComplianceResult, Test-Need64BitRelaunch, Invoke-In64Bit,
     Get-RegValue, Test-SecureBootEnabledByRegistry, Get-FirmwareType, Get-UefiVariableText, Test-EventPresent,
-    Get-RolloutGateBlock
+    Test-SecureBootServicingStarted, Test-SecureBootRebootEventFresh, Test-SecureBootBootManagerStaged,
+    Test-SecureBootFinalizeRebootPending, Get-RolloutGateBlock
 
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUPiNxN2oAVQ+wonWE+q3L6S85
-# vxygghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUkZBmBNBXZvCBWCNpPGGiWMuC
+# JTGgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -383,28 +456,28 @@ Export-ModuleMember -Function Write-ComplianceResult, Test-Need64BitRelaunch, In
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUCQFAKaP+yPbFN0eR
-# jenJXLnlR+MwDQYJKoZIhvcNAQEBBQAEggEAw9eoDzZnFE7P2CVh2kgOfD3PgPIj
-# 8Pmd51KQHfqLwGb34QHEoiZbdIljdBtfMRrkuWNjIgjo1NUHubDjDOzJH+rHoiV2
-# gpRkWe5fV8sj50OfP6XQoJQC7EbIcxd+9QnmszBNwjTMxM6tH0kwpBAEh6Aud73J
-# K4/WydDQGf0KEGXZbnCgkzz7kvafS9fvbZMT5UUCO7cBeqY3I8WBDhkOlBEGDGq9
-# WhIM8ZeewN6v55vYON3g/39hTZKwvbAlBKmlaMBZ/1TdrVCYQBxUs0Ypr0da1j1X
-# DNMi2Wl4U0EO2yaCfkEUCxqnL0HcfF8vR83UaUE8H3Ui0GK0TT71GQjUCKGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQU86PE4NCCzYW8TqPS
+# CKVvnhUYhaEwDQYJKoZIhvcNAQEBBQAEggEA0mOsSe8t8DmCI/oNf3i6s/qfUR5j
+# gXiKZV35812gKJ+t8TtJXW1Jbp6mqKu1qrlt1a+rw70NPB3ZToT9PfjR7pGL6cfd
+# KcHDY+ol/j6Rj2OQqPUbVNpkHZLx0SFaW66byTd+8CgieXUlBc5GMMBXXa3nUVl/
+# jJ5WtTKbPNAK3TbCzGOHXojvqsMy/FKTzdvNcPFCft+Vx6eN2aHAaunkqwzerjM8
+# YBNxHP/RgaAncWEeinfByptKzWP4gRrcvDEr0/zA0Hl0cmVr6nyKrO0f5uqF++tX
+# myP3R+BDr1vqDtFp/vkYbrxRFGyvBbfVaPBym8ZPgmLulZophcN756FinaGCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxMzlaMC8GCSqGSIb3DQEJBDEi
-# BCC6Yq/VKUwia8GFl+BMry21GzyYOsBrKp7B3Li99ogwXjANBgkqhkiG9w0BAQEF
-# AASCAgBk50UeDlL831wHy6Ql4+vcH1CNKZOgcK4T43tkKJKHVLCRUszWMUS+w9gV
-# x/+D1PPzHGvRKaHDBzyPquQDbczAmYNF8MXc8W13uSSFNPAISEVRYdQec8oNP61i
-# XZMVt1Ctngtkfd51Tmese1NgLZ/V1U/9PIfdcwVGb8Cju/igjZoIEM4UZAb+cQWd
-# kila888eNYkH8OCqa5GdchG2yccfjQJL5xdCKNz9zZxxJjvGXAvNwCNDuWwusPxD
-# CBB+m1yC8saUldgMGgHB07W1BNUOZ6S7rh6Kimdvn6czgbta8ML5x/7+75R8oNQQ
-# fOLPZbuwIE+igLzDexAzMfCPrSsIpdoxahgYAFvBWXn0anaZzKNheELlo7HFh2dh
-# H3pPkgxhzSvjkE2ZyP+oQYH+xJNXMQstYcAu1BEW/ruy2NsjedwsU9gbqI8RLnnw
-# Y+4rvUBsuKcZIC0I3Qb/zrg6bGKGuFbOsoRAPyfhD+TG4ozvEw9jD0hPOJ7JDEbF
-# wWxmuFaouUkIFPcWr77P4HVdJ9295SQ/q/AqZ+X7diMRqDfYHKbYjVkSHv6+1Ra0
-# 5eUfABY2PMxTtEqDdjx6J9f5u0vx11dcTIkCtwn0f7BieEoJ5W7ZCxO9VxCwYNMY
-# /Y+D0tJGxC1G0HyLl3szn1x1ypJHlSu3KG5mAsDz0lHzyRr5jQ==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MzAxNjA0MjZaMC8GCSqGSIb3DQEJBDEi
+# BCCDV2pKpXzCfxI2FJEx9wZRe9igiOoCjzEWyGZIAdP/XzANBgkqhkiG9w0BAQEF
+# AASCAgDETR3USumKpIGXjQ2ybUTDvHCbTnhPyq7QdZKhCXsTrpmnERFOjjHxPU22
+# Z4MFwyXFkX46oERLtrfLl6M+CyBZt0t0KB8r2BZkKajOjpMtPBYcYF5L70qz9dfJ
+# Y6MA5pA07WT+yavFh/PhYnO6DijEttXrw1ANt4ggqZU2EFEzOkqrzjsPNVWX0Sc7
+# q3+dTuNbuFaEj9cRMQzQxYsUoVXN59FLNdy2HTjSuJUhwymD3g5x/cZ71aMbczr3
+# FV4Ws2AjZrBabjGNcbIXd3iWe23Nr1Nr6cbHuubPs85cAo1zmRLD1Q1KeNHXt+R6
+# nIVQV+rJM0YWPhIu9JJ50/LNjXm5eZSK2x6R+hjjBzEjvlZGURM9xhfdmUZAkTD1
+# Av9jpR2oO/U69Bs6RX8OiSRXckDOpMI/O4jPGDwztGsH0mnlpJvHP/QK4KDpp6ot
+# 273RQu7garEFmNDn8DRG9vneQjvt2wQ0M0/JG9hz1fsRqDIz2LLJ5wdfnTOXJQFo
+# 5et39f51Ec3TbwMvNEelNOD77FZWCukPgKklD+CujHe2+jS83Ltvx+PzJMYnAlCQ
+# lJbn5L5N3M1RtVdyYVkUzNcQcRFn6PlOVaQJiVFR3biB+CPN1WuDFvTrstqYH4Xr
+# j6ElOV67/yogyoAGgVp47XTSR+/mjKrbTXgrIPSmN8PE+/J4gA==
 # SIG # End signature block

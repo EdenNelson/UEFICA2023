@@ -132,7 +132,8 @@ of existing CIs.
 
 - **Reboot CB** = the existing **18 CIs (shared, unchanged)** + **exactly ONE new CI**: a "Coordinated
   reboot (finalize)" CI. Its discovery returns `Compliant` unless a **finalize-stage** Secure Boot
-  servicing reboot is pending (1800/1801 newer than last boot, i.e. a staged stage waiting on a restart);
+  servicing reboot is pending (fresh 1800/1801 OR boot-manager-staged `AvailableUpdates`=`0x4100`,
+  i.e. a staged stage waiting on a restart — see the task-completion-gated trigger in §11);
   its remediation triggers the coordinated reboot (Reboot Coordinator, §2/§3), MW-gated by the deployment.
   This **replaces** the §4 idea of forking STEP 13 and STEP 15 — those stay shared/unchanged.
 - The single reboot CI is the **only new CI created across all three baselines.**
@@ -176,13 +177,19 @@ community-documented, not an officially supported API). Sources: garytown.com co
 function; sccmf12twice "Reboot Decoded"; MS Learn `CCM_ClientUtilities`/`RestartComputer`;
 anoopcnair / InformIT `CCM_ExecutionRequestEx`.
 
-**Trigger (discovery)** — non-compliant ONLY when both hold (this is "finalize a staged stage" only):
+**Trigger (discovery)** — non-compliant ONLY when (a) AND (b) hold (this is "finalize a staged stage" only):
 - (a) rollout has begun: `HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\UEFICA2023Status` present, AND
-- (b) a Secure Boot servicing reboot is pending: newest System event **1800/1801** is newer than
-  `LastBootUpTime` (the STEP-18 freshness guard).
+- (b) a reboot is pending to finalize a stage the Secure-Boot-Update task has **already processed** — EITHER
+  newest System event **1800/1801** newer than `LastBootUpTime` (the STEP-18 freshness guard), OR
+  `AvailableUpdates` shows the boot manager staged after the certs applied in-place (cert/KEK bits `0x1844`
+  cleared **and** boot-manager bit `0x100` set = the classic **`0x4100`**).
 
-Keys on 1800/1801 (Secure-Boot-specific) — never the unrelated OS pending-reboot (CBS/WU/PFRO; that stays
-STEP 06, report-only).
+Both signals are **task-completion-gated**: a freshly seeded `0x5944`/`0x280` (the task has not run yet) never
+triggers a reboot, so the variant never requests a restart before Microsoft's task is done; the registry signal
+also catches an **aged-out 1800**. Canonical predicate = `Test-SecureBootFinalizeRebootPending` in
+`SecureBootDetection.reference.psm1`; **STEP-18 reports the identical state** (sole reboot owner — see
+DESIGN.md OPEN TODO #3). Keys on Secure-Boot-specific signals — never the unrelated OS pending-reboot
+(CBS/WU/PFRO; that stays STEP 06, report-only).
 
 **Remediation — coordinated restart via the client Reboot Coordinator:**
 1. **64-bit** (Is64Bit + in-script sysnative guard) so the `…\SMS\Mobile Client` write hits the native

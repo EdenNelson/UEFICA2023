@@ -12,9 +12,8 @@
 
     Emits ONE line; rule = value Equals 'Compliant'.
       Compliant            -> SVN event 1042 recorded (or Secure Boot off, STEP 3 owns)
-      RebootRequired: ...  -> SVN stage pending a reboot (1800/1801 newer than last boot)
       NotApplied: ...      -> SVN event 1042 not recorded (expected until enforced)
-    Report-only.
+    Report-only. Whether a finalizing reboot is pending is STEP 18's finding (sole reboot owner).
 
     Author: Eden Nelson (https://github.com/EdenNelson)
 
@@ -34,30 +33,16 @@ function Test-EventPresent {
     catch { return $false }
 }
 
-function Test-RebootPending {
-    # Events 1800/1801 signal a pending Secure Boot servicing reboot. To avoid false
-    # positives from historical events, the reboot only counts as PENDING when the most
-    # recent 1800/1801 occurred AFTER the last boot (not yet satisfied by a restart).
-    $lastBoot = $null
-    try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null = $_ }
-    $ev = $null
-    try {
-        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(1800, 1801) } -MaxEvents 50 -ErrorAction Stop) |
-            Sort-Object TimeCreated -Descending | Select-Object -First 1
-    } catch { $null = $_ }
-    return [bool]($ev -and ($null -eq $lastBoot -or $ev.TimeCreated -gt $lastBoot))
-}
-
 $sb = Get-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled'
 if ($null -eq $sb -or [int]$sb -ne 1) {
     Write-Output 'Compliant'
     return
 }
 
+# This CI answers ONE question: has the SVN anti-rollback been applied (event 1042)? Whether a
+# finalizing reboot is pending is STEP 18's finding (sole reboot owner) - not duplicated here.
 if (Test-EventPresent -Id @(1042)) {
     $result = 'Compliant'
-} elseif (Test-RebootPending) {
-    $result = 'RebootRequired: SVN update pending a reboot to finalize'
 } else {
     $result = 'NotApplied: SVN update (event 1042) not recorded'
 }
@@ -67,8 +52,8 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # SIG # Begin signature block
 # MIIfQQYJKoZIhvcNAQcCoIIfMjCCHy4CAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
 # gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQU8HNm4LtFQZCh2Kkxq9FjKLHc
-# ZaqgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
+# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUUcLZGKvargPU8OJT4fZdFXl4
+# +JSgghlvMIIFjTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0B
 # AQwFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
 # VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
 # IElEIFJvb3QgQ0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQsw
@@ -208,28 +193,28 @@ Write-Output (($result -replace '\s+', ' ').Trim())
 # ZGV0ZWNoMRUwEwYKCZImiZPyLGQBGRYFaW50cmExDzANBgNVBAMTBkNUQS1DQQIT
 # XQAAAkSPdub9u4IuqwADAAACRDAJBgUrDgMCGgUAoHgwGAYKKwYBBAGCNwIBDDEK
 # MAigAoAAoQKAADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIBBDAcBgorBgEEAYI3
-# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUnvmYUAG8bsGpWYmX
-# hKzDF63Xk2EwDQYJKoZIhvcNAQEBBQAEggEAUKAMyy9mEvyV4DrnOQpcAzdCnkqw
-# 8q2I6nVzcT7495UBNqauB8aSZhGfA8KQtHckeJmd/gcvA847B3T7y6UFy1+i+HW4
-# vhLUR1WTkRw5qPhKfqhj/v4KDkKkTjCI8YHKTugkBx+xr0KuNX+N2K22yRp15iYv
-# Sf0ut/BxlMgjdyEVvJnn1qwZa/iE7yo6yigogEcw4rNVjtJB+5jamczDaXcJFikl
-# 83lfe+8Tta5UDJBA6NMflFxu0u2ERN0CDalYe44YeawV+7gtZ5/sds/Pw3SZOFuc
-# lr29I1KUUsz4dACjjWi007IziDPfNMVOQtXsB+wDvd5pih8bAsfmCW8WBqGCAyYw
+# AgELMQ4wDAYKKwYBBAGCNwIBFTAjBgkqhkiG9w0BCQQxFgQUpTvUFeq2w1yuKSgC
+# 0o3sU6qTQjowDQYJKoZIhvcNAQEBBQAEggEACX5bqqElufWqg/efgJE9BQvHmp7F
+# kKEiZaNn8WDC72QAQ6jPubY/mg5kxVZNa4y5OpYOTetMZ7ECGWm7idPTCrrVvfJg
+# dbYWgjSEBeHD7m/nq+hNpSzA50pmYHgSYkvdUmz3otm2FydaCVHCTpo8grhrPNPD
+# 3y53GLuBMdyGV9OZxeBWqtZ6kp9qnqVuJVwKPtCRkW7M02jHf7JXbVLakH+W20F6
+# mD6bDtBNiFfrQYgR0VaFuFcQipLbd95PStKMda9yGeG/RzfbJ/5hZSTiWtsUW1CC
+# ImWFliquFIABc7U1oQujmhtuNBJf0Cc6sqBUv1Y6atKGq0+hTp8RQkKTx6GCAyYw
 # ggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYD
 # VQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBH
 # NCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAqA7xhLjfEF
 # gtHEdqeVdGgwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcN
-# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MjYxOTMxNDFaMC8GCSqGSIb3DQEJBDEi
-# BCC2TDSjBSDnnIr+M9GC/YKE69oOJYEsBtfBlWoOfm694DANBgkqhkiG9w0BAQEF
-# AASCAgCdz/XC55aVn7OAyZjc2s03+TLwGIl0E8dgKiptaLCpHnoqWhU3IeFc16hm
-# BqnHftW4op3YBopaSR0UfS+Rc3fwr27CWDsMBYXUDk+h6usG8CrTOHWibE+doBN9
-# qdnvbxZrbL6VG4UU24nDe2aMY9f9bNFXyzKy1/N4vSmOudZRFx0XHPiP3cO+wnX0
-# yHEYurgIb5bLmDJYq6jOa30J5Ku/tXkXUgJDjXzbpZyz3guWezsGXxJN4YhtcUZf
-# W/khJHX3OkjFC6xBWbqWNaYWUh+AY8obpgeBmPL/dRMQ2nykkYnaDKT5Nx9aAq2v
-# YEQkFDqRH3PidvhFcdJO9WdpbLL6MsN+4KOBeou8QvBeWL8YA2viXPnZJbdDfsqJ
-# zp0JRYTqb2yvDRJ23PbuPIqQu/EY+oS+UCxI2ZR7ogurYUzfi2wf90MteCJJjZ5A
-# BIAJ80rJRTLW3vGjj6xOC1+Zkp6V+7K2Mu84AZhrX6RsGQoAP6vTxv1qszjC6Ylo
-# fNWyJEnnzdCQV+4W9yehoi+z8OUavafAQkXl5owWmkE5Wgh28PliDxxiuYkwtDD/
-# 3+NXJk1c2DB5brQAZB/9n4QrZ85IyhNriWC5GUuTpayIvYjnRCV/rFNoRCxKwO6E
-# Xa2cp+HZ28zSKeKYyllua6pUMqRW6RPh8+oiOe1z7kn2FPwfrg==
+# AQcBMBwGCSqGSIb3DQEJBTEPFw0yNjA2MzAxNjIwMDlaMC8GCSqGSIb3DQEJBDEi
+# BCDpOUPVQGbmcntV5CzY7c/fN/y83KZXW0B3I8znPkxvSjANBgkqhkiG9w0BAQEF
+# AASCAgAOwr/TwMS221YJ6V3nqHhOHbklJ12YB9zxYjOj8KgfNBkcAXhZHviCWcIM
+# qDhgl/VIwIp1Y9/t04R6GAbNPR7qVC5K3X3UJkcgPfgyv2CZsdlWa+PburG4Tgpe
+# laDu59oDXzuQX8y22QAC+CMl9MNwgF9Aruk9v+lJerZnFxbUbYDMEmHiAeQGEhxM
+# PsJ/i/FX6nHJJcinOLWPtD2fdwvGX6qOMSyIKOzg6Sz3trpyv+hBv+jZhW+dOKpE
+# I3JBtrBVMWKqNb2j1FoZ15/efJ4Htt71CTwQ8K9CMqKLUSzusRoqLZlHtj88m1Rm
+# vllZlcPjI6AJhDJNnRpH4aD0faZdRcNL77wMWLHqErBVSulIftq4OzWR4aLLA9m8
+# N8wyVfOiQZXk9F5Zyd9o2sfarPB5ZsaTo92jCYHAzfTTc8I6Hc+WJW9f5nnI4OL6
+# VAk0HGsps1FSgvuwJCGOLRW0e/OG4Z9LKCiSaUhc+6oaIsc/RUzir6D7N8j5PxIQ
+# QvNWD8izuBJ+gD44Z1gRPtKDNQLFlLMIagv/Ds/qOMEssyOrRTiLv/7NICc8od+D
+# 8mw6d7vKgC/7+ga4AJAKkee+pTIbI3sECyVRct0/DDMUxRF/2mE75pWjFydvDgwb
+# Z/oDASet8Rt/xai7a5oxlOUpw3DOmQUciOwH05ilw/5MbWrNrA==
 # SIG # End signature block
